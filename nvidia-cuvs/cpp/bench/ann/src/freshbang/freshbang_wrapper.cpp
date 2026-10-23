@@ -291,6 +291,9 @@ FreshBANG<T>::~FreshBANG()
     delete impl;
     m_pImpl = nullptr;
   }
+  // The algo lives in the process-wide cache, not in m_pImpl; release it here so its
+  // destructor runs while the CUDA context is still alive.
+  cuvs::bench::detail::clear_cached_algo_entries();
   std::cout << "[FreshBANG] Destructor called" << std::endl;
 }
 

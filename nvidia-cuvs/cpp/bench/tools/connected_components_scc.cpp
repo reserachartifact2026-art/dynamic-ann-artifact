@@ -4,6 +4,7 @@
 #include <raft/core/serialize.hpp>
 #include <raft/core/host_mdarray.hpp>
 
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -500,6 +501,197 @@ void print_degree_stats(
     std::cout << "  Zero Degree %     = "
               << (100.0 * zero_in_degree / total_nodes)
               << "%\n";
+    // ============================================================
+    // Exact in-degree histogram
+    // ============================================================
+
+    std::vector<uint64_t> indegree_histogram(
+        static_cast<size_t>(max_in) + 1,
+        0);
+
+    for (int i = start; i <= end; i++) {
+        indegree_histogram[indeg[i]]++;
+    }
+
+    std::cout << "\n==============================================\n";
+    std::cout << "Exact IN-DEGREE Histogram\n";
+    std::cout << "==============================================\n";
+
+    std::cout
+        << std::right
+        << std::setw(10) << "Degree"
+        << std::setw(15) << "Nodes"
+        << std::setw(15) << "Nodes %"
+        << std::setw(18) << "Cumulative <="
+        << std::setw(15) << "Cum. %"
+        << std::setw(15) << "Nodes >"
+        << std::setw(15) << "Overflow %"
+        << "\n";
+
+    uint64_t cumulative = 0;
+
+    for (int degree = 0; degree <= max_in; degree++) {
+
+        uint64_t count = indegree_histogram[degree];
+        cumulative += count;
+
+        uint64_t greater_than =
+            static_cast<uint64_t>(total_nodes) - cumulative;
+
+        double percentage =
+            100.0 * static_cast<double>(count) /
+            static_cast<double>(total_nodes);
+
+        double cumulative_percentage =
+            100.0 * static_cast<double>(cumulative) /
+            static_cast<double>(total_nodes);
+
+        double overflow_percentage =
+            100.0 * static_cast<double>(greater_than) /
+            static_cast<double>(total_nodes);
+
+        // Skip empty histogram rows. The cumulative value is still
+        // updated above, so the reported values remain correct.
+        if (count == 0)
+            continue;
+
+        std::cout
+            << std::setw(10) << degree
+            << std::setw(15) << count
+            << std::setw(14) << std::fixed
+            << std::setprecision(6) << percentage << "%"
+            << std::setw(18) << cumulative
+            << std::setw(14) << cumulative_percentage << "%"
+            << std::setw(15) << greater_than
+            << std::setw(14) << overflow_percentage << "%"
+            << "\n";
+    }
+
+    // ============================================================
+    // Candidate fixed-capacity analysis
+    // ============================================================
+
+    const std::vector<int> candidate_capacities = {
+        16, 24, 32, 40, 48, 64, 96, 128, 192, 256
+    };
+
+    std::cout << "\n==============================================\n";
+    std::cout << "Fixed-Capacity IN-DEGREE Analysis\n";
+    std::cout << "==============================================\n";
+
+    std::cout
+        << std::right
+        << std::setw(12) << "Capacity"
+        << std::setw(18) << "Nodes fitting"
+        << std::setw(15) << "Fit %"
+        << std::setw(18) << "Outlier nodes"
+        << std::setw(15) << "Outlier %"
+        << std::setw(20) << "Overflow entries"
+        << "\n";
+
+    for (int capacity : candidate_capacities) {
+
+        uint64_t fitting_nodes = 0;
+        uint64_t outlier_nodes = 0;
+        uint64_t overflow_entries = 0;
+
+        for (int degree = 0; degree <= max_in; degree++) {
+
+            uint64_t count = indegree_histogram[degree];
+
+            if (degree <= capacity) {
+                fitting_nodes += count;
+            }
+            else {
+                outlier_nodes += count;
+
+                overflow_entries +=
+                    static_cast<uint64_t>(degree - capacity) *
+                    count;
+            }
+        }
+
+        double fit_percentage =
+            100.0 * static_cast<double>(fitting_nodes) /
+            static_cast<double>(total_nodes);
+
+        double outlier_percentage =
+            100.0 * static_cast<double>(outlier_nodes) /
+            static_cast<double>(total_nodes);
+
+        std::cout
+            << std::setw(12) << capacity
+            << std::setw(18) << fitting_nodes
+            << std::setw(14) << std::fixed
+            << std::setprecision(6) << fit_percentage << "%"
+            << std::setw(18) << outlier_nodes
+            << std::setw(14) << outlier_percentage << "%"
+            << std::setw(20) << overflow_entries
+            << "\n";
+    }
+
+    // ============================================================
+    // Grouped histogram
+    // ============================================================
+
+    struct DegreeBin {
+        int lower;
+        int upper;
+    };
+
+    const std::vector<DegreeBin> bins = {
+        {0,   8},
+        {9,  16},
+        {17, 24},
+        {25, 32},
+        {33, 40},
+        {41, 48},
+        {49, 64},
+        {65, 96},
+        {97, 128},
+        {129, 192},
+        {193, 256},
+        {257, max_in}
+    };
+
+    std::cout << "\n==============================================\n";
+    std::cout << "Grouped IN-DEGREE Histogram\n";
+    std::cout << "==============================================\n";
+
+    std::cout
+        << std::right
+        << std::setw(15) << "Degree range"
+        << std::setw(18) << "Nodes"
+        << std::setw(15) << "Nodes %"
+        << "\n";
+
+    for (const auto& bin : bins) {
+
+        if (bin.lower > max_in || bin.lower > bin.upper)
+            continue;
+
+        int upper = std::min(bin.upper, max_in);
+        uint64_t count = 0;
+
+        for (int degree = bin.lower; degree <= upper; degree++) {
+            count += indegree_histogram[degree];
+        }
+
+        double percentage =
+            100.0 * static_cast<double>(count) /
+            static_cast<double>(total_nodes);
+
+        std::string range_label =
+            std::to_string(bin.lower) + "-" +
+            std::to_string(upper);
+
+        std::cout
+            << std::setw(15) << range_label
+            << std::setw(18) << count
+            << std::setw(14) << std::fixed
+            << std::setprecision(6) << percentage << "%"
+            << "\n";
+    }
 }
 
 // ================================================================
