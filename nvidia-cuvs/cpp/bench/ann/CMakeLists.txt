@@ -42,7 +42,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "(ARM|arm|aarch64)")
 endif()
 option(CUVS_ANN_BENCH_USE_CUVS_MG "Include cuVS ann mg algorithm in benchmark" ${BUILD_MG_ALGOS})
 option(CUVS_ANN_BENCH_SINGLE_EXE
-       "Make a single executable with benchmark as shared library modules" OFF
+       "Make a single executable with benchmark as shared library modules" ON
 )
 option(CUVS_KNN_BENCH_USE_CUVS_BRUTE_FORCE "Include cuVS brute force knn in benchmark" ON)
 
@@ -265,6 +265,7 @@ if(CUVS_ANN_BENCH_USE_CUVS_CAGRA)
     CUVS_CAGRA
     PATH
     src/cuvs/cuvs_benchmark.cu
+    src/freshbang/cuvs_bang_reverse_stage.cu
     src/freshbang/cuvs_bang_kernel.cu
     src/cuvs/cuvs_cagra_float.cu
     src/cuvs/cuvs_cagra_half.cu

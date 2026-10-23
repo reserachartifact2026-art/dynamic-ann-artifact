@@ -275,6 +275,8 @@ class FreshBANGInner {
 template <typename T>
 FreshBANG<T>::FreshBANG() : m_pImpl(nullptr)
 {
+  std::cout << "[libfreshbang.so] *** THIS iS for INTERNAL TESTING *** Please do not use in paper evaluation." << std::endl;
+  //std::cout << "[libfreshbang.so] *** THIS iS for EXPERIMENTAL EVALUATION in paper. ****" << std::endl;
   std::cout << "[FreshBANG] Constructor called" << std::endl;
 }
 

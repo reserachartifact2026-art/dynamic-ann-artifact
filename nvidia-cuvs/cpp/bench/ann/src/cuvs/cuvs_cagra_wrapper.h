@@ -79,7 +79,11 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
                                     uint32_t* reverse_graph,
                                     int64_t reverse_graph_cols,
                                     uint32_t* reverse_row_ptr,
-                                    uint32_t* reverse_counts);
+                                    uint32_t* reverse_counts,
+                                    uint32_t* reduced_graph,
+                                    uint32_t* reduced_row_ptr,
+                                    uint32_t* reduced_counts,
+                                    uint32_t* bitmask_csr);
 
 void launch_cuvs_bang_build_reverse_graph_kernel(const uint32_t* graph,
                                                  int64_t graph_rows,
@@ -270,9 +274,13 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<rmm::device_buffer> d_deleted_rows_;
   std::shared_ptr<rmm::device_buffer> d_reverse_row_ptr_;
   std::shared_ptr<rmm::device_buffer> d_reverse_counts_;
+  std::shared_ptr<rmm::device_buffer> d_reduced_row_ptr_;
+  std::shared_ptr<rmm::device_buffer> d_reduced_counts_;
+  std::shared_ptr<rmm::device_buffer> d_bitmask_csr_;
   // END: For delete experiments
   // Adding a reverse graph to store the IN neighbors for each node
   std::shared_ptr<raft::device_matrix<IdxT, int64_t, raft::row_major>> reverse_graph_; 
+  std::shared_ptr<raft::device_matrix<IdxT, int64_t, raft::row_major>> reverse_graph_csr_;
   double reverse_graph_col_scale_{1.0}; // scale factor for reverse graph column size relative to forward graph
   int rows_;
    // dataset size supplied at build time
@@ -313,6 +321,9 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   [[nodiscard]] inline auto get_reverse_graph_cols(int64_t graph_cols) const -> int64_t
   {
     if (graph_cols <= 0) { return 0; }
+    // The naive reverse graph is only the validation baseline; skip its rows*cols allocation.
+    auto* validation_env = std::getenv("CUVS_BENCH_VALIDATE_REDUCED_CSR");
+    if (validation_env && std::strcmp(validation_env, "0") == 0) { return 0; }
     auto scaled_cols = static_cast<int64_t>(std::ceil(static_cast<double>(graph_cols) *
                                                       reverse_graph_col_scale_));
     return std::max<int64_t>(graph_cols, scaled_cols);
@@ -333,6 +344,8 @@ void cuvs_cagra<T, IdxT>::build(const T* dataset, size_t nrow)
 {
   auto dataset_extents = raft::make_extents<IdxT>(nrow, dim_);
   auto params          = index_params_.cagra_params(dataset_extents, parse_metric_type(metric_));
+  std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for INTERNAL TESTING *** Please do not use in paper evaluation." << std::endl;
+  //std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for EXPERIMENTAL EVALUATION in paper. ****" << std::endl;
   std::cout << "[cuvs_cagra::build] Building index with nrow=" << nrow << std::endl;
 
   auto dataset_view_host =
@@ -1986,6 +1999,21 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
 #endif
 
   #if 1
+    auto counts_bytes = static_cast<size_t>(graph_rows) * sizeof(uint32_t);
+    auto row_ptr_bytes = static_cast<size_t>(graph_rows + 1) * sizeof(uint32_t);
+    auto stream = handle_.get_sync_stream();
+    if (!d_reduced_counts_ || d_reduced_counts_->size() < counts_bytes) {
+      d_reduced_counts_ = std::make_shared<rmm::device_buffer>(
+        counts_bytes, stream, get_mr(AllocatorType::kDevice));
+    }
+    if (!d_bitmask_csr_ || d_bitmask_csr_->size() < counts_bytes) {
+      d_bitmask_csr_ = std::make_shared<rmm::device_buffer>(
+        counts_bytes, stream, get_mr(AllocatorType::kDevice));
+    }
+    if (!d_reduced_row_ptr_ || d_reduced_row_ptr_->size() < row_ptr_bytes) {
+      d_reduced_row_ptr_ = std::make_shared<rmm::device_buffer>(
+        row_ptr_bytes, stream, get_mr(AllocatorType::kDevice));
+    }
     detail::launch_cuvs_bang_delete_kernel(
       ids,
       num_ids,
@@ -1996,7 +2024,11 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
       reverse_graph_ ? reinterpret_cast<uint32_t*>(reverse_graph_->data_handle()) : nullptr,
       reverse_graph_ ? reverse_graph_->extent(1) : int64_t{0},
       d_reverse_row_ptr_ ? static_cast<uint32_t*>(d_reverse_row_ptr_->data()) : nullptr,
-      d_reverse_counts_ ? static_cast<uint32_t*>(d_reverse_counts_->data()) : nullptr
+      d_reverse_counts_ ? static_cast<uint32_t*>(d_reverse_counts_->data()) : nullptr,
+      nullptr,  // base CSR entries are sized and owned by the delete kernel
+      static_cast<uint32_t*>(d_reduced_row_ptr_->data()),
+      static_cast<uint32_t*>(d_reduced_counts_->data()),
+      static_cast<uint32_t*>(d_bitmask_csr_->data())
       #if 0
       ,
       static_cast<uint32_t*>(d_delete_frontier_curr_->data()),
@@ -2012,7 +2044,7 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
   // log the graph dimensions after deletion for debugging
   raft::resource::sync_stream(handle_);
   auto post_delete_graph_view = index_->graph();
-  std::cout << "[delete_vectors] post-delete graph dimensions: rows=" << post_delete_graph_view.extent(0)
+  std::cout << "[delete_vectors] [approach2][post-delete graph dimensions: rows=" << post_delete_graph_view.extent(0)
             << " cols=" << post_delete_graph_view.extent(1) << std::endl;
 #if 0
  auto curr_graph = index_->graph();
