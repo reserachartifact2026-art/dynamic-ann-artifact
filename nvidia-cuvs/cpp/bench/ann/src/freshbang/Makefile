@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS ?= -std=c++17 -O2 -ggdb3
+CXXFLAGS := -std=c++17 -O2 -ggdb3
 
 # Keep macro consistent with existing manual build command
 DEFINES := -DBENCH_NS=raft::bench
@@ -22,10 +22,10 @@ SRCS_DRIVER := freshbang_driver.cpp $(SRCS_COMMON)
 
 all: $(SO_TARGET) $(DRIVER_TARGET)
 
-$(SO_TARGET): $(SRCS_COMMON) freshbang.hpp freshbang_helpers.hpp
+$(SO_TARGET): $(SRCS_COMMON) freshbang.hpp freshbang_helpers.hpp freshbang_verbose.hpp
 	$(CXX) $(CXXFLAGS) -fPIC -shared $(DEFINES) $(INCLUDES) $(SRCS_COMMON) $(LDFLAGS_SO) -o $@
 
-$(DRIVER_TARGET): $(SRCS_DRIVER) freshbang.hpp freshbang_helpers.hpp
+$(DRIVER_TARGET): $(SRCS_DRIVER) freshbang.hpp freshbang_helpers.hpp freshbang_verbose.hpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) $(INCLUDES) $(SRCS_DRIVER) $(LDFLAGS_EXE) -o $@
 
 clean:

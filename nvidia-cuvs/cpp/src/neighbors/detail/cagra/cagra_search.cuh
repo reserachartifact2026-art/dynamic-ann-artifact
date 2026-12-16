@@ -33,6 +33,11 @@
 #include <raft/linalg/norm.cuh>
 #include <raft/linalg/unary_op.cuh>
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
 namespace cuvs::neighbors::cagra::detail {
 
 template <typename DataT,
@@ -84,6 +89,15 @@ void search_main_core(
   RAFT_LOG_DEBUG("Cagra search");
   const uint32_t max_queries = plan->max_queries;
   const uint32_t query_dim   = queries.extent(1);
+  auto* hop_stats_env        = std::getenv("CUVS_CAGRA_SEARCH_HOP_STATS");
+  bool collect_hop_stats     = hop_stats_env && std::strcmp(hop_stats_env, "0") != 0 &&
+                          (plan->algo == search_algo::MULTI_CTA ||
+                           plan->algo == search_algo::SINGLE_CTA) &&
+                          !plan->persistent;
+  auto stream = raft::resource::get_cuda_stream(res);
+  if (collect_hop_stats) {
+    plan->num_executed_iterations.resize(static_cast<size_t>(max_queries) * 2, stream);
+  }
 
   for (unsigned qid = 0; qid < queries.extent(0); qid += max_queries) {
     const uint32_t n_queries = std::min<std::size_t>(max_queries, queries.extent(0) - qid);
@@ -95,7 +109,16 @@ void search_main_core(
       plan->num_seeds > 0
         ? reinterpret_cast<const IndexT*>(plan->dev_seed.data()) + (plan->num_seeds * qid)
         : nullptr;
-    uint32_t* _num_executed_iterations = nullptr;
+    uint32_t* _num_executed_iterations =
+      collect_hop_stats ? plan->num_executed_iterations.data() : nullptr;
+    std::vector<uint32_t> host_hop_counts;
+    if (collect_hop_stats) {
+      RAFT_CUDA_TRY(cudaMemsetAsync(_num_executed_iterations + n_queries,
+                                    0,
+                                    n_queries * sizeof(uint32_t),
+                                    stream));
+      host_hop_counts.resize(n_queries);
+    }
 
     (*plan)(res,
             graph,
@@ -108,6 +131,29 @@ void search_main_core(
             _num_executed_iterations,
             topk,
             set_offset(sample_filter, qid));
+
+    if (collect_hop_stats) {
+      auto* hop_counts = _num_executed_iterations + n_queries;
+      RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+      RAFT_CUDA_TRY(cudaMemcpy(host_hop_counts.data(),
+                               hop_counts,
+                               n_queries * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost));
+      uint64_t total_hops = 0;
+      uint32_t min_hops   = UINT32_MAX;
+      uint32_t max_hops   = 0;
+      for (auto hops : host_hop_counts) {
+        total_hops += hops;
+        min_hops = std::min(min_hops, hops);
+        max_hops = std::max(max_hops, hops);
+      }
+      std::printf("[cagra][search_hops] queries=%u total_expansions=%llu mean=%.2f min=%u max=%u\n",
+                  n_queries,
+                  static_cast<unsigned long long>(total_hops),
+                  n_queries ? static_cast<double>(total_hops) / n_queries : 0.0,
+                  n_queries ? min_hops : 0,
+                  max_hops);
+    }
   }
 }
 

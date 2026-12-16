@@ -7,11 +7,14 @@
 #include "../../../../src/neighbors/detail/cagra/utils.hpp"
 #include "../common/ann_types.hpp"
 #include "../common/cuda_huge_page_resource.hpp"
+#include "../freshbang/cuvs_bang_reverse_stage.cuh"
+#include "../freshbang/freshbang_verbose.hpp"
 #include "cuvs_ann_bench_utils.h"
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
+#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/composite/merge.hpp>
 #include <cuvs/neighbors/dynamic_batching.hpp>
@@ -51,6 +54,19 @@
 namespace cuvs::bench {
 
 namespace detail {
+void launch_cuvs_bang_merge_insert_neighbors(const uint64_t* ids,
+                                            size_t num_ids,
+                                            int degree,
+                                            int batch_k,
+                                            int64_t graph_rows,
+                                            const uint8_t* deleted_rows,
+                                            const int64_t* batch_neighbors,
+                                            const float* batch_distances,
+                                            algo_base::index_type* neighbors,
+                                            float* distances,
+                                            bool inner_product,
+                                            cudaStream_t stream);
+
 template <typename T>
 void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                     size_t num_ids,
@@ -68,7 +84,8 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                     int recall_at_k,
                                     uint32_t* reverse_graph,
                                     int64_t reverse_graph_cols,
-                                    uint32_t* reverse_counts);
+                                    uint32_t* reverse_counts,
+                                    DeleteReverseGraphMode reverse_graph_mode);
 
 void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
                                     size_t num_ids,
@@ -76,6 +93,12 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
                                     int64_t graph_rows,
                                     int64_t graph_cols,
                                     const std::shared_ptr<rmm::device_buffer>& d_deleted_rows,
+                                    const void* dataset,
+                                    int64_t dataset_stride,
+                                    int64_t dataset_dim,
+                                    ReverseStageDataType dataset_type,
+                                    ReverseStageMetric metric,
+                                    DeleteReverseGraphMode reverse_graph_mode,
                                     uint32_t* reverse_graph,
                                     int64_t reverse_graph_cols,
                                     uint32_t* reverse_row_ptr,
@@ -181,6 +204,10 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   void set_search_dataset(const T* dataset, size_t nrow) override;
 
   void set_insert_param(const insert_param& param);
+  void set_delete_reverse_graph_mode(DeleteReverseGraphMode mode) override
+  {
+    delete_reverse_graph_mode_ = mode;
+  }
   void insert(const T* vectors, size_t num_vectors, const uint64_t* ids = nullptr) override;
   void insert_wait(const T* vectors, size_t num_vectors, const uint64_t* ids = nullptr);
   void insert_wait1(const T* vectors, size_t num_vectors, const uint64_t* ids = nullptr);
@@ -268,6 +295,7 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<cuvs::neighbors::filtering::base_filter> filter_;
   std::vector<std::shared_ptr<cuvs::neighbors::cagra::index<T, IdxT>>> sub_indices_;
   insert_param insert_params_{};
+  DeleteReverseGraphMode delete_reverse_graph_mode_{DeleteReverseGraphMode::kReducedCsrDelta};
   bool has_inserted_data_{false};
   std::optional<std::string> graph_file_;
   // START: For delete experiments
@@ -278,7 +306,8 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<rmm::device_buffer> d_reduced_counts_;
   std::shared_ptr<rmm::device_buffer> d_bitmask_csr_;
   // END: For delete experiments
-  // Adding a reverse graph to store the IN neighbors for each node
+  // Adding a reverse graph to store the IN neighbors for each node 
+  // used for debug validations of the base graph base CSR i.e.  st.base_row_ptr
   std::shared_ptr<raft::device_matrix<IdxT, int64_t, raft::row_major>> reverse_graph_; 
   std::shared_ptr<raft::device_matrix<IdxT, int64_t, raft::row_major>> reverse_graph_csr_;
   double reverse_graph_col_scale_{1.0}; // scale factor for reverse graph column size relative to forward graph
@@ -749,7 +778,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
 {
   // print debug info
   std::cout << "[cuvs_cagra::set_search_dataset] REAL called with nrow=" << nrow << ", dim=" << dim_ << std::endl;
-  #if 1
+
   // After an insert, callers may still pass the original base dataset from config.
   // Keep the internally expanded dataset instead if the provided one is smaller.
   if (has_inserted_data_ && index_ && nrow < static_cast<size_t>(index_->graph().extent(0))) {
@@ -818,7 +847,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
               << "This is not supported. Ignoring the new dataset." << std::endl;
     return;
   }
-  
+  // Host-side dataset expansion if needed
   // if target_rows > nrow, expand the input argument dataset by copying to expanded memory zero-padding on the host memory
   if (target_rows > static_cast<int64_t>(active_nrow)) {
     std::cout << "[set_search_dataset] dataset expansion (host padding): from " << active_nrow
@@ -859,7 +888,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
       dynamic_cast<const cuvs::neighbors::vpq_dataset<float, ds_idx_type>*>(&index_->data());
     // It can happen that we are re-using a previous algo object which already has
     // the dataset set. Check if we need update.
-#if 1
+
     auto index_dataset = index_->dataset();
     bool can_reuse_index_dataset =
       !need_dataset_update_ && !has_inserted_data_ && index_dataset.data_handle() != nullptr &&
@@ -871,8 +900,10 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
       *input_dataset_v_ = raft::make_device_matrix_view<const T, int64_t>(
         index_dataset.data_handle(), index_dataset.extent(0), this->dim_);
       need_dataset_update_ = false;
+      
     } else if (static_cast<size_t>(input_dataset_v_->extent(0)) != active_nrow ||
                input_dataset_v_->data_handle() != active_dataset) {
+      // // Device-side dataset expansion: copy with padding if needed                
       auto materialized_rows = static_cast<int64_t>(active_nrow);
       std::cout << "[set_search_dataset] dataset expansion (device copy_with_padding): source_rows="
                 << active_nrow << " target_rows=" << materialized_rows << " dim=" << this->dim_
@@ -904,10 +935,10 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
 
       need_dataset_update_ = false;
     }
-    #endif
+
   }
 
-
+  // Device-side graph expansion if needed
   if (old_rows < target_rows) {
     auto mr                 = get_mr(graph_mem_);
     log_device_mem_diag("before forward graph expansion");
@@ -1055,19 +1086,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
                host_reverse_graph.size(),
                stream);
     raft::resource::sync_stream(handle_);
-#if 0
-    std::ofstream reverse_out(reverse_graph_file, std::ios::binary | std::ios::trunc);
-    if (reverse_out.good()) {
-      reverse_out.write(reinterpret_cast<const char*>(&curr_rows), sizeof(curr_rows));
-      reverse_out.write(reinterpret_cast<const char*>(&reverse_cols), sizeof(reverse_cols));
-      reverse_out.write(reinterpret_cast<const char*>(host_reverse_graph.data()),
-                        static_cast<std::streamsize>(host_reverse_graph.size() * sizeof(IdxT)));
-      reverse_out.close();
-    } else {
-      std::cerr << "Warning: failed to save reverse graph file to " << reverse_graph_file
-                << std::endl;
-    }
-#endif
+
   }
 
   // Final consistency check after dataset/graph updates and reverse-graph rebuild.
@@ -1085,7 +1104,7 @@ void cuvs_cagra<T, IdxT>::set_search_dataset(const T* dataset, size_t nrow)
     std::cout << "[set_search_dataset] final consistency check passed: graph_rows="
               << final_graph_rows << " dataset_rows=" << final_data_rows << std::endl;
   }
-  #endif
+
 }
 
 template <typename T, typename IdxT>
@@ -1615,12 +1634,15 @@ void cuvs_cagra<T, IdxT>::insert_old(const T* vectors, size_t num_vectors, const
     throw std::runtime_error("Dataset view is not initialized; call set_search_dataset() first.");
   }
 
-  std::cout << "[insert] begin: num_vectors=" << num_vectors
+  const bool verbose = detail::freshbang_verbose_logging_enabled();
+  if (verbose) {
+    std::cout << "[insert] begin: num_vectors=" << num_vectors
             << " dim=" << dim_
             << " current_graph_rows=" << index_->graph().extent(0)
             << " current_graph_degree=" << index_->graph().extent(1)
             << " current_dataset_rows=" << input_dataset_v_->extent(0)
             << std::endl;
+  }
 
   auto stream = raft::resource::get_cuda_stream(handle_);
   auto batch_size = static_cast<int64_t>(num_vectors);
@@ -1748,16 +1770,33 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
   if (!index_) {
       throw std::runtime_error("Index must be loaded or built before insert operations.");
   }
+  if (index_->graph().extent(0) > 0) {
+    if (!ids) { throw std::runtime_error("Batch insertion requires explicit row IDs"); }
+    std::unordered_set<uint64_t> batch_ids;
+    batch_ids.reserve(num_vectors);
+    for (size_t batch_row = 0; batch_row < num_vectors; ++batch_row) {
+      if (ids[batch_row] >= static_cast<uint64_t>(index_->graph().extent(0)) ||
+          !batch_ids.insert(ids[batch_row]).second) {
+        throw std::runtime_error("Insert IDs must be unique and within graph capacity");
+      }
+    }
+  }
+  if (index_->graph().extent(1) > 32) {
+    throw std::runtime_error("Within-batch insertion supports graph degree up to 32");
+  }
   if (!input_dataset_v_ || input_dataset_v_->extent(1) == 0) {
     throw std::runtime_error("Dataset view is not initialized; call set_search_dataset() first.");
   }
 
-  std::cout << "[insert] begin: num_vectors=" << num_vectors
-            << " dim=" << dim_
-            << " current_graph_rows=" << index_->graph().extent(0)
-            << " current_graph_degree=" << index_->graph().extent(1)
-            << " current_dataset_rows=" << input_dataset_v_->extent(0)
-            << std::endl;
+  const bool verbose = detail::freshbang_verbose_logging_enabled();
+  if (verbose) {
+    std::cout << "[insert] begin: num_vectors=" << num_vectors
+              << " dim=" << dim_
+              << " current_graph_rows=" << index_->graph().extent(0)
+              << " current_graph_degree=" << index_->graph().extent(1)
+              << " current_dataset_rows=" << input_dataset_v_->extent(0)
+              << std::endl;
+  }
 
   auto stream = raft::resource::get_cuda_stream(handle_);
   bool vectors_on_device = raft::get_device_for_address(vectors) >= 0;
@@ -1779,20 +1818,25 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
   }
   auto end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double, std::milli> duration_ms = end - start;
-  std::cout << "[insert] Copying vectors from host to device took " << duration_ms.count() << " ms for "  << num_vectors << " vectors." << std::endl;
+  if (verbose) {
+    std::cout << "[insert] Copying vectors from host to device took " << duration_ms.count()
+              << " ms for " << num_vectors << " vectors." << std::endl;
+  }
 
   start = std::chrono::high_resolution_clock::now(); 
   auto graph_view = index_->graph();
   if (graph_view.extent(0) == 0) {
-    std::cout << "[insert] graph is empty, delegating to build()" << std::endl;
+    if (verbose) { std::cout << "[insert] graph is empty, delegating to build()" << std::endl; }
     build(queries, num_vectors);
     has_inserted_data_ = true;
     if (insert_params_.persist && graph_file_.has_value() && !graph_file_->empty()) {
       save(*graph_file_);
-      std::cout << "[insert] persisted rebuilt index to " << *graph_file_ << std::endl;
+      if (verbose) { std::cout << "[insert] persisted rebuilt index to " << *graph_file_ << std::endl; }
     }
-    std::cout << "[insert] complete via build: graph_rows=" << index_->graph().extent(0)
-              << " dataset_rows=" << index_->data().n_rows() << std::endl;
+    if (verbose) {
+      std::cout << "[insert] complete via build: graph_rows=" << index_->graph().extent(0)
+                << " dataset_rows=" << index_->data().n_rows() << std::endl;
+    }
     return;
   }
 
@@ -1822,7 +1866,10 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
 
   end = std::chrono::high_resolution_clock::now();
   duration_ms = end - start;
-  std::cout << "[insert] validations took " << duration_ms.count() << " ms for " << batch_size << " queries." << std::endl;
+  if (verbose) {
+    std::cout << "[insert] validations took " << duration_ms.count() << " ms for "
+              << batch_size << " queries." << std::endl;
+  }
 
   rmm::device_uvector<algo_base::index_type> neighbors_buf(
     static_cast<size_t>(batch_size) * static_cast<size_t>(k), stream);
@@ -1847,7 +1894,53 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
   raft::resource::sync_stream(handle_);
   end = std::chrono::high_resolution_clock::now();
   duration_ms = end - start;
-  std::cout << "[insert] search_ex took " << duration_ms.count() << " ms for " << batch_size << " queries." << std::endl;
+  if (verbose) {
+    std::cout << "[insert] search_ex took " << duration_ms.count() << " ms for "
+              << batch_size << " queries." << std::endl;
+  }
+
+  bool batch_knn_enabled = false;
+  if (const char* value = std::getenv("CUVS_BENCH_INSERT_BATCH_KNN")) {
+    if (std::strcmp(value, "1") == 0) {
+      batch_knn_enabled = true;
+    } else if (std::strcmp(value, "0") != 0) {
+      throw std::runtime_error("CUVS_BENCH_INSERT_BATCH_KNN must be 0 or 1");
+    }
+  }
+  if (verbose) {
+    std::printf("[bang][insert_ablation] batch_knn=%d num_vectors=%zu\n",
+                static_cast<int>(batch_knn_enabled && num_vectors > 1), num_vectors);
+  }
+  if (batch_knn_enabled && num_vectors > 1) {
+    auto batch_k = static_cast<int>(std::min<size_t>(num_vectors, static_cast<size_t>(k) + 1));
+    rmm::device_uvector<float> batch_vectors(num_vectors * static_cast<size_t>(dim_), stream);
+    raft::linalg::unaryOp(batch_vectors.data(), queries, batch_vectors.size(),
+                          raft::cast_op<float>(), stream);
+    auto batch_view = raft::make_device_matrix_view<const float, int64_t>(
+      batch_vectors.data(), batch_size, dim_);
+    cuvs::neighbors::brute_force::index_params batch_params;
+    batch_params.metric = index_->metric();
+    auto batch_index = cuvs::neighbors::brute_force::build(handle_, batch_params, batch_view);
+    rmm::device_uvector<int64_t> batch_neighbors(num_vectors * batch_k, stream);
+    rmm::device_uvector<float> batch_distances(num_vectors * batch_k, stream);
+    for (int64_t start_row = 0; start_row < batch_size; start_row += 1024) {
+      auto tile_rows = std::min<int64_t>(1024, batch_size - start_row);
+      cuvs::neighbors::brute_force::search(
+        handle_, cuvs::neighbors::brute_force::search_params{}, batch_index,
+        raft::make_device_matrix_view<const float, int64_t>(
+          batch_vectors.data() + start_row * dim_, tile_rows, dim_),
+        raft::make_device_matrix_view<int64_t, int64_t>(
+          batch_neighbors.data() + start_row * batch_k, tile_rows, batch_k),
+        raft::make_device_matrix_view<float, int64_t>(
+          batch_distances.data() + start_row * batch_k, tile_rows, batch_k));
+    }
+    detail::launch_cuvs_bang_merge_insert_neighbors(
+      ids, num_vectors, k, batch_k, graph_view.extent(0),
+      static_cast<const uint8_t*>(d_deleted_rows_->data()),
+      batch_neighbors.data(), batch_distances.data(), neighbors, distances,
+      index_->metric() == cuvs::distance::DistanceType::InnerProduct, stream);
+    raft::resource::sync_stream(handle_);
+  }
 
 #if 0
 // debugging 
@@ -1879,15 +1972,18 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
   auto* graph_ptr = reinterpret_cast<const uint32_t*>(graph_view.data_handle());
   auto graph_rows = graph_view.extent(0);
   auto graph_cols = graph_view.extent(1);
-  ensure_reverse_counts_buffer(graph_rows);
-  ensure_reverse_row_ptr_buffer(graph_rows);
+  if (delete_reverse_graph_mode_ == DeleteReverseGraphMode::kReducedCsrDelta) {
+    ensure_reverse_counts_buffer(graph_rows);
+    ensure_reverse_row_ptr_buffer(graph_rows);
+  }
   auto* cached_graph_ptr = graph_ ? reinterpret_cast<const void*>(graph_->data_handle()) : nullptr;
   auto cached_graph_rows = graph_ ? graph_->extent(0) : int64_t{0};
   auto cached_graph_cols = graph_ ? graph_->extent(1) : int64_t{0};
   // get handle to dataset pointer
   auto* dataset_ptr = reinterpret_cast<T*>(dataset_->data_handle());
 #if 1
-  std::printf(
+  if (verbose) {
+    std::printf(
     "[insert_vectors] num_ids=%zu idx_graph_ptr=%p idx_rows=%lld idx_cols=%lld cached_graph_ptr=%p "
     "cached_rows=%lld cached_cols=%lld dataset_ptr=%p\n",
     num_vectors,
@@ -1898,6 +1994,7 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
     (long long)cached_graph_rows,
     (long long)cached_graph_cols,
     (const void*)dataset_ptr);
+  }
  
   detail::launch_cuvs_bang_insert_kernel(ids,
                                          num_vectors,
@@ -1915,15 +2012,18 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
                                         k,
                                         reverse_graph_ ? reinterpret_cast<uint32_t*>(reverse_graph_->data_handle()) : nullptr,
                                         reverse_graph_ ? reverse_graph_->extent(1) : int64_t{0},
-                                        d_reverse_counts_ ? static_cast<uint32_t*>(d_reverse_counts_->data()) : nullptr);
+                                        d_reverse_counts_ ? static_cast<uint32_t*>(d_reverse_counts_->data()) : nullptr,
+                                        delete_reverse_graph_mode_);
 #endif
-  std::cout << "[insert] completed: old_rows=" 
+  if (verbose) {
+    std::cout << "[insert] completed: old_rows=" 
             /*<< old_rows
             << " inserted=" << batch_size
             << " new_rows=" << new_rows
             << " graph_cols=" << cols*/
             << " dataset_rows=" << dataset_->extent(0)
             << std::endl;
+  }
 
  // save index
  #if 0
@@ -1981,38 +2081,70 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
   auto* graph_ptr = reinterpret_cast<const uint32_t*>(graph_view.data_handle());
   auto graph_rows = graph_view.extent(0);
   auto graph_cols = graph_view.extent(1);
+  // If the dataset is padded, stride can be greater than Dim
+  auto dataset_stride = dataset_ ? dataset_->extent(1) : int64_t{0};
+  auto* dataset_ptr = dataset_ ? dataset_->data_handle() : nullptr;
+  if (!dataset_ptr || dataset_->extent(0) < graph_rows || dataset_stride < dim_) {
+    throw std::runtime_error("delete requires a dataset aligned with the graph");
+  }
+  auto dataset_type = [] {
+    if constexpr (std::is_same_v<T, float>) {
+      return detail::ReverseStageDataType::kFloat32;
+    } else if constexpr (std::is_same_v<T, half>) {
+      return detail::ReverseStageDataType::kFloat16;
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+      return detail::ReverseStageDataType::kInt8;
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+      return detail::ReverseStageDataType::kUInt8;
+    } else {
+      static_assert(std::is_same_v<T, void>, "Unsupported CAGRA dataset element type");
+    }
+  }();
+  auto dataset_metric = [&] {
+    switch (parse_metric_type(metric_)) {
+      case cuvs::distance::DistanceType::InnerProduct:
+        return detail::ReverseStageMetric::kInnerProduct;
+      case cuvs::distance::DistanceType::CosineExpanded:
+        return detail::ReverseStageMetric::kCosine;
+      default: return detail::ReverseStageMetric::kL2;
+    }
+  }();
   auto* cached_graph_ptr = graph_ ? reinterpret_cast<const void*>(graph_->data_handle()) : nullptr;
   auto cached_graph_rows = graph_ ? graph_->extent(0) : int64_t{0};
   auto cached_graph_cols = graph_ ? graph_->extent(1) : int64_t{0};
-  std::printf(
-    "[delete_vectors] num_ids=%zu idx_graph_ptr=%p idx_rows=%lld idx_cols=%lld cached_graph_ptr=%p "
-    "cached_rows=%lld cached_cols=%lld\n",
-    num_ids,
-    (const void*)graph_ptr,
-    (long long)graph_rows,
-    (long long)graph_cols,
-    cached_graph_ptr,
-    (long long)cached_graph_rows,
-    (long long)cached_graph_cols);
+  if (detail::freshbang_verbose_logging_enabled()) {
+    std::printf(
+      "[delete_vectors] num_ids=%zu idx_graph_ptr=%p idx_rows=%lld idx_cols=%lld cached_graph_ptr=%p "
+      "cached_rows=%lld cached_cols=%lld\n",
+      num_ids,
+      (const void*)graph_ptr,
+      (long long)graph_rows,
+      (long long)graph_cols,
+      cached_graph_ptr,
+      (long long)cached_graph_rows,
+      (long long)cached_graph_cols);
+  }
 #if 0
   ensure_delete_workspace(num_ids, graph_rows);
 #endif
 
   #if 1
-    auto counts_bytes = static_cast<size_t>(graph_rows) * sizeof(uint32_t);
-    auto row_ptr_bytes = static_cast<size_t>(graph_rows + 1) * sizeof(uint32_t);
-    auto stream = handle_.get_sync_stream();
-    if (!d_reduced_counts_ || d_reduced_counts_->size() < counts_bytes) {
-      d_reduced_counts_ = std::make_shared<rmm::device_buffer>(
-        counts_bytes, stream, get_mr(AllocatorType::kDevice));
-    }
-    if (!d_bitmask_csr_ || d_bitmask_csr_->size() < counts_bytes) {
-      d_bitmask_csr_ = std::make_shared<rmm::device_buffer>(
-        counts_bytes, stream, get_mr(AllocatorType::kDevice));
-    }
-    if (!d_reduced_row_ptr_ || d_reduced_row_ptr_->size() < row_ptr_bytes) {
-      d_reduced_row_ptr_ = std::make_shared<rmm::device_buffer>(
-        row_ptr_bytes, stream, get_mr(AllocatorType::kDevice));
+    if (delete_reverse_graph_mode_ == DeleteReverseGraphMode::kReducedCsrDelta) {
+      auto counts_bytes = static_cast<size_t>(graph_rows) * sizeof(uint32_t);
+      auto row_ptr_bytes = static_cast<size_t>(graph_rows + 1) * sizeof(uint32_t);
+      auto stream = handle_.get_sync_stream();
+      if (!d_reduced_counts_ || d_reduced_counts_->size() < counts_bytes) {
+        d_reduced_counts_ = std::make_shared<rmm::device_buffer>(
+          counts_bytes, stream, get_mr(AllocatorType::kDevice));
+      }
+      if (!d_bitmask_csr_ || d_bitmask_csr_->size() < counts_bytes) {
+        d_bitmask_csr_ = std::make_shared<rmm::device_buffer>(
+          counts_bytes, stream, get_mr(AllocatorType::kDevice));
+      }
+      if (!d_reduced_row_ptr_ || d_reduced_row_ptr_->size() < row_ptr_bytes) {
+        d_reduced_row_ptr_ = std::make_shared<rmm::device_buffer>(
+          row_ptr_bytes, stream, get_mr(AllocatorType::kDevice));
+      }
     }
     detail::launch_cuvs_bang_delete_kernel(
       ids,
@@ -2021,14 +2153,20 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
       graph_rows,
       graph_cols,
       d_deleted_rows_,
+      dataset_ptr,
+      dataset_stride,
+      dim_,
+      dataset_type,
+      dataset_metric,
+      delete_reverse_graph_mode_,
       reverse_graph_ ? reinterpret_cast<uint32_t*>(reverse_graph_->data_handle()) : nullptr,
       reverse_graph_ ? reverse_graph_->extent(1) : int64_t{0},
       d_reverse_row_ptr_ ? static_cast<uint32_t*>(d_reverse_row_ptr_->data()) : nullptr,
       d_reverse_counts_ ? static_cast<uint32_t*>(d_reverse_counts_->data()) : nullptr,
       nullptr,  // base CSR entries are sized and owned by the delete kernel
-      static_cast<uint32_t*>(d_reduced_row_ptr_->data()),
-      static_cast<uint32_t*>(d_reduced_counts_->data()),
-      static_cast<uint32_t*>(d_bitmask_csr_->data())
+      d_reduced_row_ptr_ ? static_cast<uint32_t*>(d_reduced_row_ptr_->data()) : nullptr,
+      d_reduced_counts_ ? static_cast<uint32_t*>(d_reduced_counts_->data()) : nullptr,
+      d_bitmask_csr_ ? static_cast<uint32_t*>(d_bitmask_csr_->data()) : nullptr
       #if 0
       ,
       static_cast<uint32_t*>(d_delete_frontier_curr_->data()),
@@ -2044,8 +2182,11 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
   // log the graph dimensions after deletion for debugging
   raft::resource::sync_stream(handle_);
   auto post_delete_graph_view = index_->graph();
-  std::cout << "[delete_vectors] [approach2][post-delete graph dimensions: rows=" << post_delete_graph_view.extent(0)
-            << " cols=" << post_delete_graph_view.extent(1) << std::endl;
+  if (detail::freshbang_verbose_logging_enabled()) {
+    std::cout << "[delete_vectors] [approach2][post-delete graph dimensions: rows="
+              << post_delete_graph_view.extent(0)
+              << " cols=" << post_delete_graph_view.extent(1) << std::endl;
+  }
 #if 0
  auto curr_graph = index_->graph();
   auto curr_rows  = curr_graph.extent(0);
@@ -2409,6 +2550,9 @@ void cuvs_cagra<T, IdxT>::search_ex(
   #endif
   auto end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double, std::milli> duration_ms = end - start;
-  std::cout << "[search_ex] search_ex took " << duration_ms.count() << " ms for " << batch_size << " queries." << std::endl;  
+  if (detail::freshbang_verbose_logging_enabled()) {
+    std::cout << "[search_ex] search_ex took " << duration_ms.count() << " ms for "
+              << batch_size << " queries." << std::endl;
+  }
 }
 }  // namespace cuvs::bench

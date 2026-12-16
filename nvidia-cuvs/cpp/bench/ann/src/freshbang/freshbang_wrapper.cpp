@@ -17,6 +17,7 @@
 
 #include "freshbang_helpers.hpp"
 #include "freshbang.hpp"
+#include "freshbang_verbose.hpp"
 
 namespace cuvs::bench {
 namespace detail {
@@ -296,7 +297,6 @@ FreshBANG<T>::~FreshBANG()
   // The algo lives in the process-wide cache, not in m_pImpl; release it here so its
   // destructor runs while the CUDA context is still alive.
   cuvs::bench::detail::clear_cached_algo_entries();
-  std::cout << "[FreshBANG] Destructor called" << std::endl;
 }
 
 template <typename T>
@@ -367,6 +367,7 @@ bool FreshBANG<T>::CreateAlgo(const std::string& conf_path, FreshBANGMode mode)
   }
 
   impl->set_index_info(index.file, index.algo, static_cast<int>(user_build_params_.dataset_dim));
+  algo->set_delete_reverse_graph_mode(user_delete_params_.reverse_graph_mode);
 
   if (mode == FreshBANGMode::kLoad) {
     if (!cuvs::bench::detail::file_exists(index.file)) {
@@ -635,16 +636,62 @@ bool FreshBANG<T>::SetSearchParams(SearchParams params)
 }
 
 template <typename T>
+bool FreshBANG<T>::SetDeleteParams(DeleteParams params)
+{
+  std::lock_guard<std::recursive_mutex> api_lock(cuvs::bench::get_bench_api_mutex());
+
+  if (m_pImpl == nullptr) {
+    std::cerr << "[FreshBANG::SetDeleteParams] Error: CreateAlgo() must be called before "
+                 "SetDeleteParams()."
+              << std::endl;
+    return false;
+  }
+
+  switch (params.reverse_graph_mode) {
+    case cuvs::bench::DeleteReverseGraphMode::kReducedCsrDelta:
+    case cuvs::bench::DeleteReverseGraphMode::kBaseCsrNoDelta: break;
+    default:
+      std::cerr << "[FreshBANG::SetDeleteParams] Error: invalid reverse graph mode."
+                << std::endl;
+      return false;
+  }
+
+  auto* impl = static_cast<cuvs::bench::detail::FreshBANGInner<T>*>(m_pImpl);
+  auto cached = cuvs::bench::detail::get_cached_algo_entry(impl->index_file(),
+                                                            impl->algo_name(),
+                                                            cuvs::bench::get_dtype_string<T>(),
+                                                            impl->dim(),
+                                                            std::chrono::minutes(60));
+  if (!cached.has_value()) {
+    std::cerr << "[FreshBANG::SetDeleteParams] Error: algo cache miss for index file "
+              << impl->index_file() << ". Call CreateAlgo() again." << std::endl;
+    return false;
+  }
+
+  auto* algo_obj = static_cast<cuvs::bench::algo<T>*>(cached->algo_ptr);
+  if (algo_obj == nullptr) {
+    std::cerr << "[FreshBANG::SetDeleteParams] Error: cached algo pointer is null." << std::endl;
+    return false;
+  }
+
+  algo_obj->set_delete_reverse_graph_mode(params.reverse_graph_mode);
+  user_delete_params_ = params;
+  return true;
+}
+
+template <typename T>
 void FreshBANG<T>::BatchedSearch(
   const T* query_vectors, uint32_t batch_size, uint64_t* ids, uint32_t* neighbors, float* distances)
 {
   std::lock_guard<std::recursive_mutex> api_lock(cuvs::bench::get_bench_api_mutex());
 
-  std::cout << "[FreshBANG::BatchedSearch] batch_size=" << batch_size
-            << " query_vectors=" << static_cast<const void*>(query_vectors)
-            << " ids=" << static_cast<void*>(ids)
-            << " neighbors=" << static_cast<void*>(neighbors)
-            << " distances=" << static_cast<void*>(distances) << std::endl;
+  if (cuvs::bench::detail::freshbang_verbose_logging_enabled()) {
+    std::cout << "[FreshBANG::BatchedSearch] batch_size=" << batch_size
+              << " query_vectors=" << static_cast<const void*>(query_vectors)
+              << " ids=" << static_cast<void*>(ids)
+              << " neighbors=" << static_cast<void*>(neighbors)
+              << " distances=" << static_cast<void*>(distances) << std::endl;
+  }
 
   if (m_pImpl == nullptr) {
     std::cerr << "[FreshBANG::BatchedSearch] Error: CreateAlgo() must be called first."
@@ -668,7 +715,9 @@ void FreshBANG<T>::BatchedSearch(
 
   auto* impl = static_cast<cuvs::bench::detail::FreshBANGInner<T>*>(m_pImpl);
   if (impl->mode() == FreshBANGMode::kBuild) {
-    std::cout << "[FreshBANG::BatchedSearch] Build mode: no-op" << std::endl;
+    if (cuvs::bench::detail::freshbang_verbose_logging_enabled()) {
+      std::cout << "[FreshBANG::BatchedSearch] Build mode: no-op" << std::endl;
+    }
     return;
   }
 
@@ -749,7 +798,8 @@ bool FreshBANG<T>::SetInsertParams()
 {
   std::lock_guard<std::recursive_mutex> api_lock(cuvs::bench::get_bench_api_mutex());
 
-  std::cout << "[FreshBANG::SetInsertParams] called" << std::endl;
+  const bool verbose = cuvs::bench::detail::freshbang_verbose_logging_enabled();
+  if (verbose) { std::cout << "[FreshBANG::SetInsertParams] called" << std::endl; }
 
   if (m_pImpl == nullptr) {
     std::cerr << "[FreshBANG::SetInsertParams] Error: CreateAlgo() must be called before "
@@ -760,8 +810,10 @@ bool FreshBANG<T>::SetInsertParams()
 
   auto* impl = static_cast<cuvs::bench::detail::FreshBANGInner<T>*>(m_pImpl);
   if (impl->mode() == FreshBANGMode::kBuild) {
-    std::cout << "[FreshBANG::SetInsertParams] mode="
-              << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::SetInsertParams] mode="
+                << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    }
     return true;
   }
 
@@ -812,8 +864,10 @@ bool FreshBANG<T>::SetInsertParams()
     insert_params_json = nlohmann::json::object();
   }
 
-  std::cout << "[FreshBANG::SetInsertParams] Applying insert params: "
-            << insert_params_json.dump() << std::endl;
+  if (verbose) {
+    std::cout << "[FreshBANG::SetInsertParams] Applying insert params: "
+              << insert_params_json.dump() << std::endl;
+  }
   algo_obj->set_insert_param_from_json(insert_params_json);
 
   return true;
@@ -822,9 +876,12 @@ bool FreshBANG<T>::SetInsertParams()
 template <typename T>
 void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, const uint64_t* ids)
 {
-  std::cout << "[FreshBANG::BatchedInsert] batch_size=" << batch_size
-            << " insertvectors=" << static_cast<const void*>(insertvectors)
-            << " ids=" << ids[0] << " to " << ids[batch_size - 1] << std::endl;
+  const bool verbose = cuvs::bench::detail::freshbang_verbose_logging_enabled();
+  if (verbose && batch_size > 0 && ids != nullptr) {
+    std::cout << "[FreshBANG::BatchedInsert] batch_size=" << batch_size
+              << " insertvectors=" << static_cast<const void*>(insertvectors)
+              << " ids=" << ids[0] << " to " << ids[batch_size - 1] << std::endl;
+  }
 
   if (m_pImpl == nullptr) {
     std::cerr << "[FreshBANG::BatchedInsert] Error: CreateAlgo() must be called before "
@@ -839,16 +896,20 @@ void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, co
   }
 
   // Debug: print first 10 components of first insert vector
-  std::cout << "[FreshBANG::BatchedInsert] First insert vector (first 10 components): ";
-  for (int i = 0; i < std::min(10, static_cast<int>(user_build_params_.dataset_dim)); ++i) {
-    std::cout << static_cast<double>(insertvectors[i]) << " ";
+  if (verbose && batch_size > 0) {
+    std::cout << "[FreshBANG::BatchedInsert] First insert vector (first 10 components): ";
+    for (int i = 0; i < std::min(10, static_cast<int>(user_build_params_.dataset_dim)); ++i) {
+      std::cout << static_cast<double>(insertvectors[i]) << " ";
+    }
+    std::cout << std::endl;
   }
-  std::cout << std::endl;
 
   auto* impl = static_cast<cuvs::bench::detail::FreshBANGInner<T>*>(m_pImpl);
   if (impl->mode() == FreshBANGMode::kBuild) {
-    std::cout << "[FreshBANG::BatchedInsert] mode="
-              << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::BatchedInsert] mode="
+                << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    }
     return;
   }
 
@@ -890,10 +951,12 @@ void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, co
   bool use_build_path    = !has_index_on_disk;
   if (has_index_on_disk && !impl->has_live_index()) {
     try {
-      std::cout << "[FreshBANG::BatchedInsert] Loading existing index from '"
-                << impl->index_file() << "' before insert" << std::endl;
+      if (verbose) {
+        std::cout << "[FreshBANG::BatchedInsert] Loading existing index from '"
+                  << impl->index_file() << "' before insert" << std::endl;
+      }
       algo_obj->load(impl->index_file());
-      std::cout << "[FreshBANG::BatchedInsert] load() completed" << std::endl;
+      if (verbose) { std::cout << "[FreshBANG::BatchedInsert] load() completed" << std::endl; }
       impl->set_has_live_index(true);
     } catch (const std::exception& e) {
       std::cerr << "[FreshBANG::BatchedInsert] Warning: failed to load existing index '"
@@ -902,8 +965,10 @@ void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, co
       use_build_path = true;
     }
   } else if (has_index_on_disk && impl->has_live_index()) {
-    std::cout << "[FreshBANG::BatchedInsert] Skipping load(); using in-memory index built in this process"
-              << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::BatchedInsert] Skipping load(); using in-memory index built in this process"
+                << std::endl;
+    }
   }
 
   // Special case: if no index exists on disk (or load failed), treat insert as build.
@@ -912,16 +977,20 @@ void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, co
           << impl->index_file() << "'. Treating insert as build operation." << std::endl;
 
     algo_obj->set_build_output_file(impl->index_file());
-    std::cout << "[FreshBANG::BatchedInsert] Calling build() with " << batch_size
-              << " vectors" << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::BatchedInsert] Calling build() with " << batch_size
+                << " vectors" << std::endl;
+    }
     algo_obj->build(insertvectors, batch_size);
-    std::cout << "[FreshBANG::BatchedInsert] build() completed" << std::endl;
+    if (verbose) { std::cout << "[FreshBANG::BatchedInsert] build() completed" << std::endl; }
 
     auto index_path = std::filesystem::path(impl->index_file());
     if (index_path.has_parent_path()) {
       std::filesystem::create_directories(index_path.parent_path());
-      std::cout << "[FreshBANG::BatchedInsert] Ensured directory exists: "
-                << index_path.parent_path() << std::endl;
+      if (verbose) {
+        std::cout << "[FreshBANG::BatchedInsert] Ensured directory exists: "
+                  << index_path.parent_path() << std::endl;
+      }
     }
 #if _KVDEBUG    
     std::cout << "[FreshBANG::BuildIndex] Calling save('" << "/mnt/ssd_volume/cuvs_benchmarks/index/./datasets/sift10k/index/cuvs_cagra.graph_degree32.intermediate_graph_degree32.graph_build_algoNN_DESCENT.before" << "')" << std::endl;
@@ -939,15 +1008,18 @@ void FreshBANG<T>::BatchedInsert(const T* insertvectors, uint32_t batch_size, co
     algo_obj->insert(insertvectors, batch_size, ids);
   }
 
-  std::cout << "[INSERT] Insert completed successfully" << std::endl;
+  if (verbose) { std::cout << "[INSERT] Insert completed successfully" << std::endl; }
 
 }
 
 template <typename T>
 void FreshBANG<T>::BatchedDelete(const uint64_t* ids, uint32_t batch_size)
 {
-  std::cout << "[FreshBANG::BatchedDelete] batch_size=" << batch_size
-            << " ids=" << ids[0] << " to " << ids[batch_size - 1] << std::endl;
+  const bool verbose = cuvs::bench::detail::freshbang_verbose_logging_enabled();
+  if (verbose && batch_size > 0 && ids != nullptr) {
+    std::cout << "[FreshBANG::BatchedDelete] batch_size=" << batch_size
+              << " ids=" << ids[0] << " to " << ids[batch_size - 1] << std::endl;
+  }
 
   if (m_pImpl == nullptr) {
     std::cerr << "[FreshBANG::BatchedDelete] Error: CreateAlgo() must be called before "
@@ -957,7 +1029,9 @@ void FreshBANG<T>::BatchedDelete(const uint64_t* ids, uint32_t batch_size)
   }
 
   if (batch_size == 0) {
-    std::cout << "[FreshBANG::BatchedDelete] batch_size is 0; skipping delete" << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::BatchedDelete] batch_size is 0; skipping delete" << std::endl;
+    }
     return;
   }
 
@@ -969,8 +1043,10 @@ void FreshBANG<T>::BatchedDelete(const uint64_t* ids, uint32_t batch_size)
 
   auto* impl = static_cast<cuvs::bench::detail::FreshBANGInner<T>*>(m_pImpl);
   if (impl->mode() == FreshBANGMode::kBuild) {
-    std::cout << "[FreshBANG::BatchedDelete] mode="
-              << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    if (verbose) {
+      std::cout << "[FreshBANG::BatchedDelete] mode="
+                << cuvs::bench::detail::mode_to_string(impl->mode()) << ": no-op" << std::endl;
+    }
     return;
   }
 
@@ -1012,10 +1088,12 @@ void FreshBANG<T>::BatchedDelete(const uint64_t* ids, uint32_t batch_size)
   bool has_index_on_disk = cuvs::bench::detail::file_exists(impl->index_file());
   if (has_index_on_disk && !impl->has_live_index()) {
     try {
-      std::cout << "[FreshBANG::BatchedDelete] Loading existing index from '"
-                << impl->index_file() << "' before delete" << std::endl;
+      if (verbose) {
+        std::cout << "[FreshBANG::BatchedDelete] Loading existing index from '"
+                  << impl->index_file() << "' before delete" << std::endl;
+      }
       algo_obj->load(impl->index_file());
-      std::cout << "[FreshBANG::BatchedDelete] load() completed" << std::endl;
+      if (verbose) { std::cout << "[FreshBANG::BatchedDelete] load() completed" << std::endl; }
       impl->set_has_live_index(true);
     } catch (const std::exception& e) {
       std::cerr << "[FreshBANG::BatchedDelete] Error: failed to load existing index '"
@@ -1029,7 +1107,7 @@ void FreshBANG<T>::BatchedDelete(const uint64_t* ids, uint32_t batch_size)
   }
 
  algo_obj->delete_vectors(ids, static_cast<size_t>(batch_size));
-  std::cout << "[FreshBANG::BatchedDelete] delete() completed" << std::endl;
+  if (verbose) { std::cout << "[FreshBANG::BatchedDelete] delete() completed" << std::endl; }
 }
 
 template <typename T>

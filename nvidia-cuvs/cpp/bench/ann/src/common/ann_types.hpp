@@ -80,6 +80,8 @@ struct algo_property {
   MemoryType query_memory_type;
 };
 
+enum class DeleteReverseGraphMode { kReducedCsrDelta, kBaseCsrNoDelta };
+
 class algo_base {
  public:
   using index_type = int64_t;
@@ -187,6 +189,8 @@ class algo : public algo_base {
   {
     throw std::runtime_error("Delete operation is not supported for this algorithm");
   }
+
+  virtual void set_delete_reverse_graph_mode(DeleteReverseGraphMode /*mode*/) {}
 
   /**
    * Set insert parameters from JSON configuration (optional, for algorithms that support insert).

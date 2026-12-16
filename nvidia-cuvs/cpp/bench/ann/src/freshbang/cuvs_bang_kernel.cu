@@ -4,6 +4,7 @@
  */
 #include "../cuvs/cuvs_cagra_wrapper.h"
 #include "cuvs_bang_reverse_stage.cuh"
+#include "cuvs_bang_reverse_naive.cuh"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -381,30 +382,16 @@ if (threadIdx.x == 0 && blockIdx.x == 0) {
 
   if (cur_row >= static_cast<uint64_t>(params.graph_rows)) { return; }
   if (col_idx >= static_cast<uint64_t>(params.graph_cols)) { return; }
-  
-  // Pre-compute a fallback neighbor to pad invalid/out-of-range slots so the graph
-  // stays regular. Thread 0 scans the search results for the first valid live node
-  // and broadcasts it through shared memory to all threads in the block.
-  __shared__ uint32_t s_fallback_neighbor;
-  if (col_idx == 0) {
-   
-   if( params.deleted_rows[cur_row] == 0)
-   {
-    // This row is already live (not deleted) — no need to search for a fallback neighbor.
-    printf("[bang_insert_kernel1] WARNING: row %llu is already live (not deleted) before insertion; skipping fallback neighbor search.\n",
-           static_cast<unsigned long long>(cur_row));
-           return;
-   }
-
-   s_fallback_neighbor = UINT32_MAX; // sentinel: no valid fallback found yet
-    for (int k = 0; k < recall_at_k; ++k) {
-      auto nb = d_search_neighbors[row_idx * recall_at_k + k];
-      if (nb >= 0 && nb < params.graph_rows && params.deleted_rows[nb] != 1) {
-        s_fallback_neighbor = static_cast<uint32_t>(nb);
-        break;
-      }
+  if (params.deleted_rows[cur_row] == 0) {
+    if (col_idx == 0) {
+      printf("[bang_insert_kernel1] WARNING: row %llu is already live; skipping insertion.\n",
+             static_cast<unsigned long long>(cur_row));
     }
+    return;
   }
+
+  __shared__ uint32_t s_forward_neighbors[32];
+  __shared__ int s_forward_count;
 
   // First Step: copy d_insert_vectors to the appropriate location in the dataset 
   uint32_t dims_per_thread =  (vector_dim + blockDim.x - 1) / blockDim.x; // ceiling division to cover all dimensions
@@ -415,42 +402,52 @@ if (threadIdx.x == 0 && blockIdx.x == 0) {
   }
   __syncthreads();
 
-  // Second Step: Update the adjacency list for the current row with the search neighbors
-  // returned by the search kernel.
-  // - col_idx < recall_at_k : use the actual search result; pad with fallback if invalid/deleted.
-  // - col_idx >= recall_at_k: no search result exists (OOB); pad with fallback to keep graph regular.
-  // Reverse graph is rebuilt globally before delete, so we avoid incremental reverse updates here.
-  if (static_cast<int64_t>(col_idx) < static_cast<int64_t>(recall_at_k)) {
-    auto nbr_val = d_search_neighbors[(row_idx * recall_at_k) + col_idx];
-    if (nbr_val >= 0 && nbr_val < params.graph_rows && params.deleted_rows[nbr_val] != 1) {
-      // Valid neighbor — write into forward graph.
-      params.graph[(cur_row * static_cast<uint64_t>(params.graph_cols)) + col_idx] =
-        static_cast<uint32_t>(nbr_val);
-    } else if (s_fallback_neighbor != UINT32_MAX) {
-      // Invalid or deleted result — pad with fallback.
-      params.graph[(cur_row * static_cast<uint64_t>(params.graph_cols)) + col_idx] = s_fallback_neighbor;
+  if (col_idx == 0) {
+    int count = 0;
+    auto try_add = [&](uint32_t candidate, bool allow_deleted) {
+      if (static_cast<int64_t>(candidate) >= params.graph_rows || candidate == cur_row ||
+          (!allow_deleted && params.deleted_rows[candidate] == 1)) { return; }
+      for (int previous = 0; previous < count; ++previous) {
+        if (s_forward_neighbors[previous] == candidate) { return; }
+      }
+      s_forward_neighbors[count++] = candidate;
+    };
+
+    for (int rank = 0; rank < recall_at_k && count < params.graph_cols; ++rank) {
+      auto candidate = d_search_neighbors[row_idx * recall_at_k + rank];
+      if (candidate >= 0) { try_add(static_cast<uint32_t>(candidate), true); }
     }
-    else {
-      // Invalid or deleted result and no fallback neighbor found — leave the slot as-is.
-       printf("[bang_insert_kernel1] WARNING: no valid neighbor found for inserted row %llu at col_idx %lld; leaving slot as-is.\n",
-              static_cast<unsigned long long>(cur_row), static_cast<long long>(col_idx));
+    int direct_count = count;
+    for (int direct = 0; direct < direct_count && count < params.graph_cols; ++direct) {
+      auto base = static_cast<uint64_t>(s_forward_neighbors[direct]) * params.graph_cols;
+      for (int64_t neighbor_col = 0;
+           neighbor_col < params.graph_cols && count < params.graph_cols;
+           ++neighbor_col) {
+        try_add(params.graph[base + neighbor_col], false);
+      }
     }
-    // else: no valid neighbor found at all — leave the slot as-is.
-  } else if (s_fallback_neighbor != UINT32_MAX) {
-    // Slot has no corresponding search result (graph_cols > recall_at_k) — pad to keep graph regular.
-    params.graph[(cur_row * static_cast<uint64_t>(params.graph_cols)) + col_idx] = s_fallback_neighbor;
-  }
-  else
-  {
-    // Slot has no corresponding search result and no fallback neighbor found — leave the slot as-is.
-    printf("[bang_insert_kernel1] WARNING: no valid neighbor found for inserted row %llu at col_idx %lld; leaving slot as-is.\n",
-           static_cast<unsigned long long>(cur_row), static_cast<long long>(col_idx));
+    auto scan_start = (static_cast<uint64_t>(cur_row) + 1) %
+                      static_cast<uint64_t>(params.graph_rows);
+    for (int64_t offset = 0; offset < params.graph_rows && count < params.graph_cols; ++offset) {
+      auto candidate = static_cast<uint32_t>(
+        (scan_start + static_cast<uint64_t>(offset)) % static_cast<uint64_t>(params.graph_rows));
+      try_add(candidate, false);
+    }
+    s_forward_count = count;
   }
   __syncthreads();
 
-  //__syncthreads();
-  // if (col_idx == 0) { params.deleted_rows[cur_row] = 0; }
-  //__syncthreads();
+  if (col_idx < params.graph_cols) {
+    if (s_forward_count > 0) {
+      params.graph[cur_row * static_cast<uint64_t>(params.graph_cols) + col_idx] =
+        s_forward_neighbors[col_idx % s_forward_count];
+    } else if (col_idx == 0) {
+      printf("[bang_insert_kernel1] WARNING: no live candidate for inserted row %llu.\n",
+             static_cast<unsigned long long>(cur_row));
+    }
+  }
+
+  __syncthreads();
 }
   
  template<typename T>
@@ -491,6 +488,110 @@ __global__ void cuvs_bang_insert_kernel3(InsertKernelParams params)
   }
 }
 
+__global__ void cuvs_bang_merge_insert_neighbors_kernel(
+  const uint64_t* ids, size_t num_ids, int degree, int batch_k, int64_t graph_rows,
+  const uint8_t* deleted_rows, const int64_t* batch_neighbors, const float* batch_distances,
+  algo_base::index_type* neighbors, float* distances, bool inner_product, int min_x1)
+{
+  auto row = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= num_ids) { return; }
+  algo_base::index_type candidates[65];
+  float scores[65];
+  algo_base::index_type selected[32];
+  float selected_scores[32];
+  int count = 0;
+  auto add = [&](algo_base::index_type candidate, float distance) {
+    if (candidate < 0 || static_cast<uint64_t>(candidate) >= static_cast<uint64_t>(graph_rows) ||
+        static_cast<uint64_t>(candidate) == ids[row]) { return; }
+    for (int previous = 0; previous < count; ++previous) {
+      if (candidates[previous] == candidate) { return; }
+    }
+    candidates[count] = candidate;
+    scores[count++] = inner_product ? -distance : distance;
+  };
+  for (int col = 0; col < degree; ++col) {
+    auto candidate = neighbors[row * degree + col];
+    if (candidate >= 0 && candidate < graph_rows && deleted_rows[candidate] != 1) {
+      add(candidate, distances[row * degree + col]);
+    }
+  }
+  int old_count = count;
+  for (int col = 0; col < batch_k; ++col) {
+    auto local_id = batch_neighbors[row * batch_k + col];
+    if (local_id >= 0 && static_cast<size_t>(local_id) < num_ids &&
+        static_cast<size_t>(local_id) != row) {
+      add(static_cast<algo_base::index_type>(ids[local_id]), batch_distances[row * batch_k + col]);
+    }
+  }
+  int anchors = old_count < min_x1 ? old_count : min_x1;
+  if (anchors > degree) { anchors = degree; }
+  int selected_count = 0;
+  for (int slot = 0; slot < degree; ++slot) {
+    int best = -1;
+    int limit = slot < anchors ? old_count : count;
+    for (int candidate = 0; candidate < limit; ++candidate) {
+      if (candidates[candidate] < 0) { continue; }
+      if (best < 0 || scores[candidate] < scores[best] ||
+          (scores[candidate] == scores[best] && candidates[candidate] < candidates[best])) {
+        best = candidate;
+      }
+    }
+    if (best < 0) { break; }
+    selected[selected_count] = candidates[best];
+    selected_scores[selected_count++] = scores[best];
+    candidates[best] = -1;
+  }
+  for (int slot = 1; slot < selected_count; ++slot) {
+    auto candidate = selected[slot];
+    auto score = selected_scores[slot];
+    int position = slot;
+    while (position > 0 && score < selected_scores[position - 1]) {
+      selected[position] = selected[position - 1];
+      selected_scores[position] = selected_scores[position - 1];
+      --position;
+    }
+    selected[position] = candidate;
+    selected_scores[position] = score;
+  }
+  for (int col = 0; col < degree; ++col) {
+    auto offset = row * degree + col;
+    neighbors[offset] = col < selected_count ? selected[col] : -1;
+    distances[offset] = col < selected_count
+                         ? (inner_product ? -selected_scores[col] : selected_scores[col])
+                         : CUDART_INF_F;
+  }
+}
+
+void launch_cuvs_bang_merge_insert_neighbors(
+  const uint64_t* ids, size_t num_ids, int degree, int batch_k, int64_t graph_rows,
+  const uint8_t* deleted_rows, const int64_t* batch_neighbors, const float* batch_distances,
+  algo_base::index_type* neighbors, float* distances, bool inner_product, cudaStream_t stream)
+{
+  if (!ids || degree <= 0 || degree > 32 || batch_k > degree + 1) {
+    throw std::runtime_error("Batch insert merge requires IDs and graph degree in [1, 32]");
+  }
+  int min_x1 = 4;
+  if (const char* value = std::getenv("CUVS_BENCH_INSERT_MIN_X1")) {
+    char* end = nullptr;
+    auto parsed = std::strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < 0 || parsed > 32) {
+      throw std::runtime_error("CUVS_BENCH_INSERT_MIN_X1 must be an integer in [0, 32]");
+    }
+    min_x1 = static_cast<int>(parsed);
+  }
+  rmm::device_uvector<uint64_t> device_ids(num_ids, rmm::cuda_stream_view{stream});
+  RAFT_CUDA_TRY(cudaMemcpyAsync(device_ids.data(), ids, num_ids * sizeof(uint64_t),
+                               cudaMemcpyHostToDevice, stream));
+  cuvs_bang_merge_insert_neighbors_kernel<<<(num_ids + 127) / 128, 128, 0, stream>>>(
+    device_ids.data(), num_ids, degree, batch_k, graph_rows, deleted_rows,
+    batch_neighbors, batch_distances, neighbors, distances, inner_product, min_x1);
+  RAFT_CUDA_TRY(cudaPeekAtLastError());
+  if (freshbang_verbose_logging_enabled()) {
+    std::printf("[bang][insert_batch_knn] ids=%zu degree=%d batch_k=%d old_anchors=%d\n",
+                num_ids, degree, batch_k, min_x1);
+  }
+}
+
 template<typename T>
 void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                     size_t num_ids,
@@ -508,10 +609,18 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                     int recall_at_k,
                                     uint32_t* reverse_graph,
                                     int64_t reverse_graph_cols,
-                                    uint32_t* reverse_counts)
+                                    uint32_t* reverse_counts,
+                                    DeleteReverseGraphMode reverse_graph_mode)
 {
   if (num_ids == 0) { return; }
   if (graph_rows <= 0 || graph_cols <= 0) { return; }
+  if (reverse_graph_mode != DeleteReverseGraphMode::kReducedCsrDelta &&
+      reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
+    throw std::runtime_error("Unsupported delete reverse graph mode");
+  }
+  if (graph_cols > 32) {
+    throw std::runtime_error("FreshBANG insert requires graph degree <= 32");
+  }
   
   auto* mutable_graph_ptr = const_cast<uint32_t*>(graph_ptr);
   auto* deleted_rows      = static_cast<uint8_t*>(d_deleted_rows->data());
@@ -534,7 +643,7 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
   T* d_insert_vectors = nullptr;
 
   RAFT_CUDA_TRY(cudaMalloc(reinterpret_cast<void**>(&d_insert_vectors), num_ids * vector_dim * sizeof(T)));
-  RAFT_CUDA_TRY(cudaMemcpy(d_insert_vectors, h_insert_vectors, num_ids * vector_dim * sizeof(T), cudaMemcpyHostToDevice));
+  RAFT_CUDA_TRY(cudaMemcpy(d_insert_vectors, h_insert_vectors, num_ids * vector_dim * sizeof(T), cudaMemcpyDefault));
 
   try {
     cuvs_bang_insert_kernel1<<<blocks, threads>>>(params,
@@ -545,13 +654,26 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                                   d_search_neighbors,
                                                   d_search_distances);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    reverse_stage_insert(mutable_graph_ptr,
-                         graph_rows,
-                         graph_cols,
-                         deleted_rows,
-                         params.row_num,
-                         num_ids,
-                         ReverseStageBuffers{});
+    if (reverse_graph_mode == DeleteReverseGraphMode::kBaseCsrNoDelta) {
+      reverse_stage_invalidate();
+      reverse_naive_insert(mutable_graph_ptr,
+                           graph_rows,
+                           graph_cols,
+                           deleted_rows,
+                           params.row_num,
+                           num_ids);
+      reverse_stage_invalidate();
+    } else if (reverse_graph_mode == DeleteReverseGraphMode::kReducedCsrDelta) {
+      reverse_stage_insert(mutable_graph_ptr,
+                           graph_rows,
+                           graph_cols,
+                           deleted_rows,
+                           params.row_num,
+                           num_ids,
+                           ReverseStageBuffers{});
+    } else {
+      throw std::runtime_error("Unsupported delete reverse graph mode");
+    }
   } catch (...) {
     cudaFree(params.row_num);
     cudaFree(d_insert_vectors);
@@ -561,7 +683,9 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
   RAFT_CUDA_TRY(cudaFree(params.row_num));
   RAFT_CUDA_TRY(cudaFree(d_insert_vectors));
 
-  std::printf("[bang] insert kernel processed=%zu ids\n", num_ids);
+  if (freshbang_verbose_logging_enabled()) {
+    std::printf("[bang] insert kernel processed=%zu ids\n", num_ids);
+  }
 }
 
 __global__ void cuvs_bang_delete_kernel1(DeleteKernelParams params)
@@ -988,14 +1112,15 @@ void launch_cuvs_bang_build_reverse_graph_kernel(const uint32_t* graph,
                            cudaMemcpyDeviceToHost));  
   std::printf("[bang] total_reverse_edges=%u\n", h_total_reverse_edges);
 #endif
-  // Persistent so repeated validation builds don't fragment memory shared with the RMM pool.
-  static std::shared_ptr<rmm::device_buffer> write_offsets_buf;
+  // Keep the CUDA allocation alive through shutdown; destroying it after RMM teardown can call
+  // a resource whose dynamic type has already been destroyed.
+  static auto* write_offsets_buf = new std::shared_ptr<rmm::device_buffer>();
   auto write_offsets_bytes = static_cast<size_t>(graph_rows) * sizeof(uint32_t);
-  if (!write_offsets_buf || write_offsets_buf->size() < write_offsets_bytes) {
-    write_offsets_buf = std::make_shared<rmm::device_buffer>(write_offsets_bytes,
-                                                             rmm::cuda_stream_view{});
+  if (!*write_offsets_buf || (*write_offsets_buf)->size() < write_offsets_bytes) {
+    *write_offsets_buf = std::make_shared<rmm::device_buffer>(write_offsets_bytes,
+                                                              rmm::cuda_stream_view{});
   }
-  auto* d_reverse_write_offsets = static_cast<uint32_t*>(write_offsets_buf->data());
+  auto* d_reverse_write_offsets = static_cast<uint32_t*>((*write_offsets_buf)->data());
   RAFT_CUDA_TRY(cudaMemcpy(d_reverse_write_offsets,
                            reverse_row_ptr,
                            static_cast<size_t>(graph_rows) * sizeof(uint32_t),
@@ -1090,6 +1215,12 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
                                     int64_t graph_rows,
                                     int64_t graph_cols,
                                     const std::shared_ptr<rmm::device_buffer>& d_deleted_rows,
+                                    const void* dataset,
+                                    int64_t dataset_stride,
+                                    int64_t dataset_dim,
+                                    ReverseStageDataType dataset_type,
+                                    ReverseStageMetric metric,
+                                    DeleteReverseGraphMode reverse_graph_mode,
                                     uint32_t* reverse_graph,
                                     int64_t reverse_graph_cols,
                                     uint32_t* reverse_row_ptr,
@@ -1107,51 +1238,74 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
   }
   auto* mutable_graph_ptr = const_cast<uint32_t*>(graph_ptr);
   auto* deleted_rows      = static_cast<uint8_t*>(d_deleted_rows->data());
-  auto* validation_env = std::getenv("CUVS_BENCH_VALIDATE_REDUCED_CSR");
-  auto validation = ReverseStageValidation::kBatch;
-  if (validation_env && std::strcmp(validation_env, "0") == 0) {
-    validation = ReverseStageValidation::kDisabled;
-  } else if (validation_env && std::strcmp(validation_env, "2") == 0) {
-    validation = ReverseStageValidation::kAllRows;
-  }
-
-  if (validation != ReverseStageValidation::kDisabled) {
-    if (!reverse_graph || !reverse_row_ptr || !reverse_counts) {
-      throw std::runtime_error("ReverseStage validation requires baseline reverse CSR buffers");
-    }
-    launch_cuvs_bang_build_reverse_graph_kernel(mutable_graph_ptr,
-                                                graph_rows,
-                                                graph_cols,
-                                                reverse_graph,
-                                                reverse_graph_cols,
-                                                deleted_rows,
-                                                reverse_row_ptr,
-                                                reverse_counts);
+  if (reverse_graph_mode != DeleteReverseGraphMode::kReducedCsrDelta &&
+      reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
+    throw std::runtime_error("Unsupported delete reverse graph mode");
   }
 
   uint64_t* device_ids = nullptr;
   RAFT_CUDA_TRY(cudaMalloc(reinterpret_cast<void**>(&device_ids), num_ids * sizeof(uint64_t)));
-  RAFT_CUDA_TRY(cudaMemcpy(device_ids, ids, num_ids * sizeof(uint64_t), cudaMemcpyHostToDevice));
-  ReverseStageBuffers buffers{reduced_row_ptr,
-                              reduced_counts,
-                              bitmask_csr,
-                              reverse_graph,
-                              reverse_row_ptr};
   try {
-    reverse_stage_delete(mutable_graph_ptr,
-                         graph_rows,
-                         graph_cols,
-                         deleted_rows,
-                         device_ids,
-                         num_ids,
-                         buffers,
-                         validation);
+    RAFT_CUDA_TRY(cudaMemcpy(device_ids, ids, num_ids * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    if (reverse_graph_mode == DeleteReverseGraphMode::kBaseCsrNoDelta) {
+      reverse_naive_delete(mutable_graph_ptr,
+                           graph_rows,
+                           graph_cols,
+                           deleted_rows,
+                           device_ids,
+                           num_ids);
+      reverse_stage_invalidate();
+    } else {
+      auto* validation_env = std::getenv("CUVS_BENCH_VALIDATE_REDUCED_CSR");
+      auto validation = validation_env ? ReverseStageValidation::kBatch
+                   : ReverseStageValidation::kDisabled;
+      if (validation_env && std::strcmp(validation_env, "0") == 0) {
+        validation = ReverseStageValidation::kDisabled;
+      } else if (validation_env && std::strcmp(validation_env, "2") == 0) {
+        validation = ReverseStageValidation::kAllRows;
+      }
+
+      if (validation != ReverseStageValidation::kDisabled) {
+        if (!reverse_graph || !reverse_row_ptr || !reverse_counts) {
+          throw std::runtime_error("ReverseStage validation requires baseline reverse CSR buffers");
+        }
+        launch_cuvs_bang_build_reverse_graph_kernel(mutable_graph_ptr,
+                                                    graph_rows,
+                                                    graph_cols,
+                                                    reverse_graph,
+                                                    reverse_graph_cols,
+                                                    deleted_rows,
+                                                    reverse_row_ptr,
+                                                    reverse_counts);
+      }
+
+      ReverseStageBuffers buffers{reduced_row_ptr,
+                                  reduced_counts,
+                                  bitmask_csr,
+                                  reverse_graph,
+                                  reverse_row_ptr};
+      reverse_stage_delete(mutable_graph_ptr,
+                           graph_rows,
+                           graph_cols,
+                           deleted_rows,
+                           dataset,
+                           dataset_stride,
+                           dataset_dim,
+                           dataset_type,
+                           metric,
+                           device_ids,
+                           num_ids,
+                           buffers,
+                           validation);
+    }
   } catch (...) {
     cudaFree(device_ids);
     throw;
   }
   RAFT_CUDA_TRY(cudaFree(device_ids));
-  std::printf("[bang] delete processed=%zu ids\n", num_ids);
+  if (freshbang_verbose_logging_enabled()) {
+    std::printf("[bang] delete processed=%zu ids\n", num_ids);
+  }
 }
 
 
@@ -1461,7 +1615,8 @@ template void launch_cuvs_bang_insert_kernel<float>(const uint64_t* ids,
                                                      int recall_at_k,
                                                      uint32_t* reverse_graph,
                                                      int64_t reverse_graph_cols,
-                                                     uint32_t* reverse_counts);
+                                                     uint32_t* reverse_counts,
+                                                     DeleteReverseGraphMode reverse_graph_mode);
 
 template void launch_cuvs_bang_insert_kernel<half>(const uint64_t* ids,
                                                     size_t num_ids,
@@ -1482,7 +1637,8 @@ template void launch_cuvs_bang_insert_kernel<half>(const uint64_t* ids,
                                                     int recall_at_k,
                                                     uint32_t* reverse_graph,
                                                     int64_t reverse_graph_cols,
-                                                    uint32_t* reverse_counts);
+                                                    uint32_t* reverse_counts,
+                                                    DeleteReverseGraphMode reverse_graph_mode);
 
 template void launch_cuvs_bang_insert_kernel<int8_t>(const uint64_t* ids,
                                                       size_t num_ids,
@@ -1503,7 +1659,8 @@ template void launch_cuvs_bang_insert_kernel<int8_t>(const uint64_t* ids,
                                                       int recall_at_k,
                                                       uint32_t* reverse_graph,
                                                       int64_t reverse_graph_cols,
-                                                      uint32_t* reverse_counts);
+                                                      uint32_t* reverse_counts,
+                                                      DeleteReverseGraphMode reverse_graph_mode);
 
 template void launch_cuvs_bang_insert_kernel<uint8_t>(const uint64_t* ids,
                                                        size_t num_ids,
@@ -1524,7 +1681,8 @@ template void launch_cuvs_bang_insert_kernel<uint8_t>(const uint64_t* ids,
                                                        int recall_at_k,
                                                        uint32_t* reverse_graph,
                                                        int64_t reverse_graph_cols,
-                                                       uint32_t* reverse_counts);
+                                                       uint32_t* reverse_counts,
+                                                       DeleteReverseGraphMode reverse_graph_mode);
 
 
 }  // namespace cuvs::bench::detail

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../common/ann_types.hpp"
+
 #include <cstdint>
 #include <string>
 
@@ -22,6 +24,12 @@ typedef struct _InsertParams
     bool persist_graph = false;
 } InsertParams;
 
+struct DeleteParams
+{
+    cuvs::bench::DeleteReverseGraphMode reverse_graph_mode{
+        cuvs::bench::DeleteReverseGraphMode::kReducedCsrDelta};
+};
+
 enum class FreshBANGMode {
     kLegacy = 0,
     kBuild,
@@ -36,6 +44,7 @@ private:
     // user supplied params for build and search, 
     BuildParams user_build_params_;
     SearchParams user_search_params_;
+    DeleteParams user_delete_params_;
 
 public:
     static constexpr const char* kDistanceMeasure_Euclidean = "euclidean";
@@ -49,10 +58,13 @@ public:
 
     bool CreateAlgo(const std::string& conf_path, FreshBANGMode mode = FreshBANGMode::kLegacy);
 
+    // The base vector buffer is retained as the search dataset; keep it alive through searching.
     bool BuildIndex(const T* base_vectors, uint32_t num_base_vectors);
 
     // called only ONCE in the beginning, not before every search
     bool SetSearchParams(SearchParams param);
+
+    bool SetDeleteParams(DeleteParams params);
 
     // called only ONCE in the beginning, not before every insert
     bool SetInsertParams();
