@@ -34,7 +34,8 @@ void reverse_stage_insert(uint32_t* graph,
                           uint8_t* deleted_rows,
                           const uint64_t* device_ids,
                           size_t num_ids,
-                          ReverseStageBuffers buffers);
+                          ReverseStageBuffers buffers,
+                          bool full_csr = false);
 
 void reverse_stage_delete(uint32_t* graph,
                           int64_t graph_rows,
@@ -48,6 +49,7 @@ void reverse_stage_delete(uint32_t* graph,
                           const uint64_t* device_ids,
                           size_t num_ids,
                           ReverseStageBuffers buffers,
-                          ReverseStageValidation validation = ReverseStageValidation::kDisabled);
+                          ReverseStageValidation validation = ReverseStageValidation::kDisabled,
+                          bool full_csr = false);
 
 }  // namespace cuvs::bench::detail

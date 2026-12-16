@@ -615,6 +615,7 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
   if (num_ids == 0) { return; }
   if (graph_rows <= 0 || graph_cols <= 0) { return; }
   if (reverse_graph_mode != DeleteReverseGraphMode::kReducedCsrDelta &&
+      reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrWithDelta &&
       reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
     throw std::runtime_error("Unsupported delete reverse graph mode");
   }
@@ -663,16 +664,15 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                            params.row_num,
                            num_ids);
       reverse_stage_invalidate();
-    } else if (reverse_graph_mode == DeleteReverseGraphMode::kReducedCsrDelta) {
+    } else {
       reverse_stage_insert(mutable_graph_ptr,
                            graph_rows,
                            graph_cols,
                            deleted_rows,
                            params.row_num,
                            num_ids,
-                           ReverseStageBuffers{});
-    } else {
-      throw std::runtime_error("Unsupported delete reverse graph mode");
+                           ReverseStageBuffers{},
+                           reverse_graph_mode == DeleteReverseGraphMode::kBaseCsrWithDelta);
     }
   } catch (...) {
     cudaFree(params.row_num);
@@ -1239,6 +1239,7 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
   auto* mutable_graph_ptr = const_cast<uint32_t*>(graph_ptr);
   auto* deleted_rows      = static_cast<uint8_t*>(d_deleted_rows->data());
   if (reverse_graph_mode != DeleteReverseGraphMode::kReducedCsrDelta &&
+      reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrWithDelta &&
       reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
     throw std::runtime_error("Unsupported delete reverse graph mode");
   }
@@ -1296,7 +1297,8 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
                            device_ids,
                            num_ids,
                            buffers,
-                           validation);
+                           validation,
+                           reverse_graph_mode == DeleteReverseGraphMode::kBaseCsrWithDelta);
     }
   } catch (...) {
     cudaFree(device_ids);

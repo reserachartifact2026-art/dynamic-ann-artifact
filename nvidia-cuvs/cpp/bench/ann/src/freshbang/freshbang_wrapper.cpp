@@ -649,6 +649,7 @@ bool FreshBANG<T>::SetDeleteParams(DeleteParams params)
 
   switch (params.reverse_graph_mode) {
     case cuvs::bench::DeleteReverseGraphMode::kReducedCsrDelta:
+    case cuvs::bench::DeleteReverseGraphMode::kBaseCsrWithDelta:
     case cuvs::bench::DeleteReverseGraphMode::kBaseCsrNoDelta: break;
     default:
       std::cerr << "[FreshBANG::SetDeleteParams] Error: invalid reverse graph mode."

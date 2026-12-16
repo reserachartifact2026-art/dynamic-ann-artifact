@@ -80,7 +80,7 @@ struct algo_property {
   MemoryType query_memory_type;
 };
 
-enum class DeleteReverseGraphMode { kReducedCsrDelta, kBaseCsrNoDelta };
+enum class DeleteReverseGraphMode { kReducedCsrDelta, kBaseCsrNoDelta, kBaseCsrWithDelta };
 
 class algo_base {
  public:

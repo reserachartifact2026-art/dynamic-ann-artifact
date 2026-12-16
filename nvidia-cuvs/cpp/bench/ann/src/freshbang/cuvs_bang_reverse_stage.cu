@@ -30,7 +30,8 @@ __global__ void reverse_stage_count_base_csr_kernel(const uint32_t* graph,
                                                     int64_t graph_cols,
                                                     const uint8_t* deleted_rows,
                                                     uint32_t* reverse_counts,
-                                                    uint32_t* bitmask_csr)
+                                                    uint32_t* bitmask_csr,
+                                                    bool full_csr)
 {
   auto col_idx = static_cast<int64_t>(threadIdx.x);
   for (int64_t src_row = blockIdx.x; src_row < graph_rows; src_row += gridDim.x) {
@@ -43,7 +44,7 @@ __global__ void reverse_stage_count_base_csr_kernel(const uint32_t* graph,
       }
 
       bool reciprocal = false;
-      for (int64_t out_col = 0; out_col < graph_cols; ++out_col) {
+      for (int64_t out_col = 0; !full_csr && out_col < graph_cols; ++out_col) {
         if (graph[static_cast<uint64_t>(dst) * graph_cols + out_col] == src_row) {
           atomicOr(bitmask_csr + dst, uint32_t{1} << out_col);
           reciprocal = true;
@@ -69,7 +70,8 @@ __global__ void reverse_stage_fill_base_csr_kernel(const uint32_t* graph,
                                                    const uint8_t* deleted_rows,
                                                    const uint32_t* bitmask_csr,
                                                    uint32_t* reverse_graph,
-                                                   uint32_t* reverse_write_offsets)
+                                                   uint32_t* reverse_write_offsets,
+                                                   bool full_csr)
 {
   auto col_idx = static_cast<int64_t>(threadIdx.x);
   for (int64_t src_row = blockIdx.x; src_row < graph_rows; src_row += gridDim.x) {
@@ -82,7 +84,7 @@ __global__ void reverse_stage_fill_base_csr_kernel(const uint32_t* graph,
       }
 
       bool reciprocal = false;
-      for (int64_t out_col = 0; out_col < graph_cols; ++out_col) {
+      for (int64_t out_col = 0; !full_csr && out_col < graph_cols; ++out_col) {
         if (graph[static_cast<uint64_t>(dst) * graph_cols + out_col] == src_row &&
             (bitmask_csr[dst] & (uint32_t{1} << out_col))) {
           reciprocal = true;
@@ -164,6 +166,7 @@ struct ReverseStageCtx {
   uint32_t* buf_dst;
   unsigned long long buf_cap;
   unsigned long long* counters;
+  bool full_csr;
 };
 
 __device__ bool reverse_stage_unlink_in_edge(const ReverseStageCtx& ctx,
@@ -323,7 +326,7 @@ __device__ bool reverse_stage_unlink_in_edge(const ReverseStageCtx& ctx, uint32_
   ctx.dirty_rows[u] = 1;
 
   auto v = ctx.graph[static_cast<uint64_t>(u) * ctx.cols + pos];
-  if (static_cast<int64_t>(v) < ctx.rows && ctx.deleted[v] != 1 && v != u) {
+  if (!ctx.full_csr && static_cast<int64_t>(v) < ctx.rows && ctx.deleted[v] != 1 && v != u) {
     for (int k = 0; k < ctx.num_views; ++k) {
       uint32_t begin, end;
       reverse_stage_csr_range(ctx.views[k], v, begin, end);
@@ -427,7 +430,9 @@ __global__ void reverse_stage_link_in_edges_kernel(ReverseStageCtx ctx)
     unsigned dirty_mask = __ballot_sync(kReverseStageFullWarp, dirty);
     // A clean slot with the same value means the edge is already represented.
     bool first_new = dirty && valid && (peers & ~dirty_mask) == 0 && lane == __ffs(peers) - 1;
-    if (first_new && !reverse_stage_row_contains(ctx, v, self)) { reverse_stage_append_edge(ctx, self, v); }
+    if (first_new && (ctx.full_csr || !reverse_stage_row_contains(ctx, v, self))) {
+      reverse_stage_append_edge(ctx, self, v);
+    }
   }
 }
 
@@ -445,7 +450,8 @@ __global__ void reverse_stage_filter_edges_kernel(ReverseStageCtx ctx,
         src == dst || ctx.deleted[src] == 1 || ctx.deleted[dst] == 1) {
       continue;
     }
-    if (!reverse_stage_row_contains(ctx, src, dst) || reverse_stage_row_contains(ctx, dst, src)) { continue; }
+    if (!reverse_stage_row_contains(ctx, src, dst) ||
+      (!ctx.full_csr && reverse_stage_row_contains(ctx, dst, src))) { continue; }
     auto idx  = atomicAdd(ctx.counters + kKept, 1ULL);
     keys[idx] = dst;
     vals[idx] = src;
@@ -528,7 +534,7 @@ __global__ void reverse_stage_delete_repair_kernel(ReverseStageCtx ctx,
       process(ctx.views[k].vals[entry]);
     }
   }
-  for (auto c = static_cast<int64_t>(threadIdx.x); c < ctx.cols; c += blockDim.x) {
+  for (auto c = static_cast<int64_t>(threadIdx.x); !ctx.full_csr && c < ctx.cols; c += blockDim.x) {
     auto x = ctx.graph[d_base + c];
     if (static_cast<int64_t>(x) < ctx.rows && reverse_stage_row_contains(ctx, x, dead)) { process(x); }
   }
@@ -673,7 +679,7 @@ __global__ void reverse_stage_delete_overlap_kernel(ReverseStageCtx ctx,
       process(incoming);
     }
   }
-  for (auto col = static_cast<int64_t>(warp); col < ctx.cols; col += warp_count) {
+  for (auto col = static_cast<int64_t>(warp); !ctx.full_csr && col < ctx.cols; col += warp_count) {
     auto incoming = ctx.graph[dead_base + col];
     process(incoming);
   }
@@ -749,18 +755,21 @@ __global__ void reverse_stage_validate_in_nodes_kernel(const uint64_t* ids,
     for (auto i = baseline_row_ptr[row]; ok && i < baseline_row_ptr[row + 1]; ++i) {
       auto src = baseline[i];
       if (static_cast<int64_t>(src) >= ctx.rows || ctx.deleted[src] == 1) { continue; }
-      if (!in_csrs(src) && !forward_in(src)) { report(src, 1); ok = false; }
+      if (!in_csrs(src) && (ctx.full_csr || !forward_in(src))) { report(src, 1); ok = false; }
     }
     for (int k = 0; ok && k < ctx.num_views; ++k) {
       uint32_t begin, end;
       reverse_stage_csr_range(ctx.views[k], row, begin, end);
       for (auto i = begin; ok && i < end; ++i) {
         auto src = ctx.views[k].vals[i];
+        if (ctx.full_csr &&
+          (src == kReverseStageInvalid || static_cast<int64_t>(src) >= ctx.rows ||
+           ctx.deleted[src] == 1 || !reverse_stage_row_contains(ctx, src, row))) { continue; }
         if (src != kReverseStageInvalid && !in_baseline(src)) { report(src, 2); ok = false; }
       }
     }
     auto base = static_cast<uint64_t>(row) * ctx.cols;
-    for (int64_t c = 0; ok && c < ctx.cols; ++c) {
+    for (int64_t c = 0; !ctx.full_csr && ok && c < ctx.cols; ++c) {
       auto src = ctx.graph[base + c];
       if (static_cast<int64_t>(src) >= ctx.rows || ctx.deleted[src] == 1) { continue; }
       if (reverse_stage_row_contains(ctx, src, row) && !in_baseline(src)) { report(src, 3); ok = false; }
@@ -812,6 +821,7 @@ struct ReverseStageState {
   unsigned long long tmp_cap = 0;
   unsigned long long buf_cap = 0;
   bool base_ready            = false;
+  bool full_csr              = false;
   uint32_t* base_row_ptr     = nullptr;
   uint32_t* base_counts      = nullptr;
   uint32_t* base_bitmask     = nullptr;
@@ -847,16 +857,18 @@ void reverse_stage_invalidate()
   }
 }
 
-ReverseStageState& reverse_stage_prepare(const uint32_t* graph, int64_t rows, int64_t cols)
+ReverseStageState& reverse_stage_prepare(const uint32_t* graph, int64_t rows, int64_t cols,
+                                          bool full_csr)
 {
   if (cols > 32) { throw std::runtime_error("ReverseStage dirty bitmask requires graph_cols <= 32"); }
   auto& st = reverse_stage_state();
-  if (st.graph != graph || st.rows != rows || st.cols != cols) {
+  if (st.graph != graph || st.rows != rows || st.cols != cols || st.full_csr != full_csr) {
     reverse_stage_release_deltas(st);
     st.base_ready = false;
     st.graph      = graph;
     st.rows       = rows;
     st.cols       = cols;
+    st.full_csr   = full_csr;
     RAFT_CUDA_TRY(cudaMemset(st.dirty_bits.reserve(rows), 0, rows * sizeof(uint32_t)));
     RAFT_CUDA_TRY(cudaMemset(st.dirty_rows.reserve(rows), 0, rows * sizeof(uint8_t)));
   }
@@ -871,7 +883,8 @@ uint32_t reverse_stage_build_base_csr(const uint32_t* graph,
                                       DevBuf<uint32_t>& reverse_graph,
                                       uint32_t* reverse_row_ptr,
                                       uint32_t* reverse_counts,
-                                      uint32_t* bitmask_csr);
+                                      uint32_t* bitmask_csr,
+                                      bool full_csr);
 
 // Consolidates all deltas by rebuilding the base CSR from the forward graph.
 void reverse_stage_rebuild_base(ReverseStageState& st, const uint8_t* deleted)
@@ -884,7 +897,8 @@ void reverse_stage_rebuild_base(ReverseStageState& st, const uint8_t* deleted)
                                                st.base_vals,
                                                st.base_row_ptr,
                                                st.base_counts,
-                                               st.base_bitmask);
+                                               st.base_bitmask,
+                                               st.full_csr);
   st.base_ready = true;
 }
 
@@ -921,7 +935,8 @@ ReverseStageCtx reverse_stage_begin_batch(ReverseStageState& st,
   return ReverseStageCtx{const_cast<uint32_t*>(st.graph), st.rows,      st.cols,      deleted,
                    st.dirty_bits.p,                 st.dirty_rows.p, st.views.p, num_views,
                    st.tmp_row.p,                    st.tmp_col.p, st.tmp_val.p, tmp_cap,
-                   st.buf_src.p,                    st.buf_dst.p, buf_cap,      st.counters.p};
+                   st.buf_src.p,                    st.buf_dst.p, buf_cap,      st.counters.p,
+                   st.full_csr};
 }
 
 void reverse_stage_read_counters(const ReverseStageState& st, unsigned long long* out)
@@ -1000,7 +1015,7 @@ void reverse_stage_commit(ReverseStageState& st, const ReverseStageCtx& ctx, con
     size_t free_bytes = 0, total_bytes = 0;
     RAFT_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
     std::printf("[bang][reverse_stage][%s] staged=%llu buffered=%llu delta_edges=%llu deltas=%zu "
-                "unresolved=%llu dedup=%llu overlap_fallback=%llu gpu_free_mb=%zu\n",
+                "unresolved=%llu dedup=%llu overlap_fallback=%llu gpu_free_mb=%zu mode=%s\n",
                 tag,
                 counters[kTmpCount],
                 buffered,
@@ -1009,7 +1024,8 @@ void reverse_stage_commit(ReverseStageState& st, const ReverseStageCtx& ctx, con
                 counters[kUnresolved],
                 counters[kDedup],
                 counters[kOverlapFallback],
-                free_bytes >> 20);
+                free_bytes >> 20,
+                st.full_csr ? "basecsr_delta" : "reducedcsr_delta");
   }
 }
 
@@ -1020,7 +1036,8 @@ uint32_t reverse_stage_build_base_csr(const uint32_t* graph,
                                       DevBuf<uint32_t>& reverse_graph,
                                       uint32_t* reverse_row_ptr,
                                       uint32_t* reverse_counts,
-                                      uint32_t* bitmask_csr)
+                                      uint32_t* bitmask_csr,
+                                      bool full_csr)
 {
   if (!graph || !reverse_row_ptr || !reverse_counts || !bitmask_csr ||
       graph_rows <= 0 || graph_cols <= 0) {
@@ -1036,7 +1053,7 @@ uint32_t reverse_stage_build_base_csr(const uint32_t* graph,
   auto blocks = static_cast<uint32_t>(graph_rows < 10000 ? graph_rows : 10000);
   auto threads = static_cast<uint32_t>(graph_cols);
   reverse_stage_count_base_csr_kernel<<<blocks, threads>>>(
-    graph, graph_rows, graph_cols, deleted_rows, reverse_counts, bitmask_csr);
+    graph, graph_rows, graph_cols, deleted_rows, reverse_counts, bitmask_csr, full_csr);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
 
   void* scan_tmp = nullptr;
@@ -1074,7 +1091,8 @@ uint32_t reverse_stage_build_base_csr(const uint32_t* graph,
                                                                    deleted_rows,
                                                                    bitmask_csr,
                                                                    reverse_graph.p,
-                                                                   write_offsets);
+                                                                   write_offsets,
+                                                                   full_csr);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
   RAFT_CUDA_TRY(cudaDeviceSynchronize());
   return used;
@@ -1137,7 +1155,8 @@ void reverse_stage_insert(uint32_t* graph,
                           uint8_t* deleted_rows,
                           const uint64_t* device_ids,
                           size_t num_ids,
-                          ReverseStageBuffers buffers)
+                          ReverseStageBuffers buffers,
+                          bool full_csr)
 {
   if (num_ids == 0) { return; }
   if (!graph || !deleted_rows || !device_ids || graph_rows <= 0 || graph_cols <= 0) {
@@ -1157,7 +1176,7 @@ void reverse_stage_insert(uint32_t* graph,
                 static_cast<long long>(reverse_degree), static_cast<long long>(graph_cols));
   }
 
-  auto& st = reverse_stage_prepare(graph, graph_rows, graph_cols);
+  auto& st = reverse_stage_prepare(graph, graph_rows, graph_cols, full_csr);
   bool buffers_changed = (buffers.base_row_ptr && st.base_row_ptr != buffers.base_row_ptr) ||
                          (buffers.base_counts && st.base_counts != buffers.base_counts) ||
                          (buffers.reciprocal_bitmask &&
@@ -1198,7 +1217,8 @@ void reverse_stage_delete(uint32_t* graph,
                           const uint64_t* device_ids,
                           size_t num_ids,
                           ReverseStageBuffers buffers,
-                          ReverseStageValidation validation)
+                          ReverseStageValidation validation,
+                          bool full_csr)
 {
   if (num_ids == 0) { return; }
   if (!graph || !deleted_rows || !dataset || !device_ids || graph_rows <= 0 || graph_cols <= 0 ||
@@ -1220,7 +1240,7 @@ void reverse_stage_delete(uint32_t* graph,
     throw std::runtime_error("ReverseStage CSR row pointers cannot represent all graph edges");
   }
 
-  auto& st = reverse_stage_prepare(graph, graph_rows, graph_cols);
+  auto& st = reverse_stage_prepare(graph, graph_rows, graph_cols, full_csr);
   bool buffers_changed = st.base_row_ptr != buffers.base_row_ptr ||
                          st.base_counts != buffers.base_counts ||
                          st.base_bitmask != buffers.reciprocal_bitmask;
