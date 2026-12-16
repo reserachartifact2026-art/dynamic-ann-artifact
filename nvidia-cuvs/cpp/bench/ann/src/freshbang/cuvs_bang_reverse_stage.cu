@@ -1271,7 +1271,8 @@ void reverse_stage_delete(uint32_t* graph,
   auto slots = counters[kTmpCount];
 
   auto ctx = reverse_stage_begin_batch(st, deleted_rows, num_views, slots, 3 * slots);
-  const bool timing = std::getenv("CUVS_BENCH_REPAIR_TIMING") != nullptr;
+  auto* timing_env = std::getenv("CUVS_BENCH_REPAIR_TIMING");
+  const bool timing = timing_env && std::strcmp(timing_env, "0") != 0;
   auto t0 = std::chrono::steady_clock::now();
   auto lap = [&]() {
     if (!timing) { return 0.0; }

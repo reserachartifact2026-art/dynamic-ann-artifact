@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,6 +27,30 @@
 
 
 namespace cuvs::bench::detail {
+
+namespace {
+
+const char* delete_reverse_graph_mode_name(DeleteReverseGraphMode mode)
+{
+  switch (mode) {
+    case DeleteReverseGraphMode::kReducedCsrDelta: return "reducedcsr_delta";
+    case DeleteReverseGraphMode::kBaseCsrNoDelta: return "basecsr_nodelta";
+    case DeleteReverseGraphMode::kBaseCsrWithDelta: return "basecsr_delta";
+  }
+  return "unknown";
+}
+
+void log_delete_reverse_graph_mode(DeleteReverseGraphMode mode)
+{
+  static std::once_flag logged;
+  std::call_once(logged, [mode] {
+    std::printf("[FreshBANG] DeleteReverseGraphMode=%s\n",
+                delete_reverse_graph_mode_name(mode));
+  });
+}
+
+}  // namespace
+
   typedef struct _DeleteKernelParams {
     uint64_t* row_num; // rows to be deleted
     size_t num_ids;
@@ -619,6 +644,7 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
       reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
     throw std::runtime_error("Unsupported delete reverse graph mode");
   }
+  log_delete_reverse_graph_mode(reverse_graph_mode);
   if (graph_cols > 32) {
     throw std::runtime_error("FreshBANG insert requires graph degree <= 32");
   }
@@ -1243,6 +1269,7 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
       reverse_graph_mode != DeleteReverseGraphMode::kBaseCsrNoDelta) {
     throw std::runtime_error("Unsupported delete reverse graph mode");
   }
+  log_delete_reverse_graph_mode(reverse_graph_mode);
 
   uint64_t* device_ids = nullptr;
   RAFT_CUDA_TRY(cudaMalloc(reinterpret_cast<void**>(&device_ids), num_ids * sizeof(uint64_t)));

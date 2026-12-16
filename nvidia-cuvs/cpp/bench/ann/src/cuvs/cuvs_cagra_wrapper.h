@@ -295,7 +295,7 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<cuvs::neighbors::filtering::base_filter> filter_;
   std::vector<std::shared_ptr<cuvs::neighbors::cagra::index<T, IdxT>>> sub_indices_;
   insert_param insert_params_{};
-  DeleteReverseGraphMode delete_reverse_graph_mode_{DeleteReverseGraphMode::kBaseCsrWithDelta};
+  DeleteReverseGraphMode delete_reverse_graph_mode_{DeleteReverseGraphMode::kBaseCsrNoDelta};
   bool has_inserted_data_{false};
   std::optional<std::string> graph_file_;
   // START: For delete experiments
@@ -352,7 +352,7 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
     if (graph_cols <= 0) { return 0; }
     // The naive reverse graph is only the validation baseline; skip its rows*cols allocation.
     auto* validation_env = std::getenv("CUVS_BENCH_VALIDATE_REDUCED_CSR");
-    if (validation_env && std::strcmp(validation_env, "0") == 0) { return 0; }
+    if (!validation_env || std::strcmp(validation_env, "0") == 0) { return 0; }
     auto scaled_cols = static_cast<int64_t>(std::ceil(static_cast<double>(graph_cols) *
                                                       reverse_graph_col_scale_));
     return std::max<int64_t>(graph_cols, scaled_cols);
@@ -373,8 +373,8 @@ void cuvs_cagra<T, IdxT>::build(const T* dataset, size_t nrow)
 {
   auto dataset_extents = raft::make_extents<IdxT>(nrow, dim_);
   auto params          = index_params_.cagra_params(dataset_extents, parse_metric_type(metric_));
-  std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for INTERNAL TESTING *** Please do not use in paper evaluation." << std::endl;
-  //std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for EXPERIMENTAL EVALUATION in paper. ****" << std::endl;
+  //std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for INTERNAL TESTING *** Please do not use in paper evaluation." << std::endl;
+  std::cout << "[libcuvs_cagra_ann_bench.so] *** THIS iS for EXPERIMENTAL EVALUATION in paper. ****" << std::endl;
   std::cout << "[cuvs_cagra::build] Building index with nrow=" << nrow << std::endl;
 
   auto dataset_view_host =

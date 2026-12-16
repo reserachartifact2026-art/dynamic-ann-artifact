@@ -27,7 +27,7 @@ typedef struct _InsertParams
 struct DeleteParams
 {
     cuvs::bench::DeleteReverseGraphMode reverse_graph_mode{
-        cuvs::bench::DeleteReverseGraphMode::kBaseCsrWithDelta};
+        cuvs::bench::DeleteReverseGraphMode::kBaseCsrNoDelta};
 };
 
 enum class FreshBANGMode {
