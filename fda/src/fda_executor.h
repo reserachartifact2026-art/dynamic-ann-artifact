@@ -27,6 +27,7 @@ struct FdaStats {
     double totalWallMs      = 0.0;
     double totalRecall10    = 0.0;
     double recallComputeMs  = 0.0;
+    unsigned k              = 10;   // recall@k reported by print()
 
     void print() const;
 };

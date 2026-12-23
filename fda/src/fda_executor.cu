@@ -33,8 +33,8 @@ void FdaStats::print() const {
         printf("  Merge phase:     %.3f ms (avg %.1f ms/merge)\n",
                totalMergeMs, totalMergeMs / mergesFired);
     if (queries > 0)
-        printf("  10-recall@10:    %.2f%% (compute: %.1f ms)\n",
-               totalRecall10 / queries, recallComputeMs);
+        printf("  Recall@%u:        %.2f%% (compute: %.1f ms)\n",
+               k, totalRecall10 / queries, recallComputeMs);
 }
 
 // ============================================================================
@@ -61,6 +61,7 @@ FdaExecutor::FdaExecutor(uint8_t* h_initialGraph, unsigned numBasePoints,
       h_groundtruth(h_groundtruth_), gtK(gtK_),
       numAllQueries(numQueries)
 {
+    stats.k = k_;
     allocateUnifiedIndex(&idx, ltiCount, tempCapacity, maxTemps, totalCapacity_);
     loadLTIFromHost(&idx, h_initialGraph, numBasePoints, medoidId);
 
@@ -758,7 +759,7 @@ void FdaExecutor::computeAllRecall() {
 
     // Per-batch evolution: average recall for each query batch.
     printf("\n=== Per-batch recall (in workload order) ===\n");
-    printf("batch  | avg recall@10 | LTI in GT | RW in GT | LTI hits | RW hits\n");
+    printf("batch  | avg Recall@%u | LTI in GT | RW in GT | LTI hits | RW hits\n", k);
     fflush(stdout);
 
     unsigned batchIdx = 0;
@@ -782,7 +783,7 @@ void FdaExecutor::computeAllRecall() {
             if (q < pb.perQueryGT.size() && !pb.perQueryGT[q].empty()) {
                 gt    = pb.perQueryGT[q].data();
                 gtLen = (unsigned)pb.perQueryGT[q].size();
-                if (gtLen > k) gtLen = k;   // 10-recall@10
+                if (gtLen > k) gtLen = k;   // Recall@k
             } else {
                 gt    = h_groundtruth + (size_t)qIdx * gtK;
                 gtLen = k;
@@ -790,7 +791,7 @@ void FdaExecutor::computeAllRecall() {
             const unsigned* pred_slots = pb.predictedTopK.data() + (size_t)q * k;
 
             // Translate predicted slots → pointIds before comparing with GT
-            unsigned predPointIds[64];   // k ≤ 64 in practice
+            std::vector<unsigned> predPointIds(k);
             for (unsigned i = 0; i < k; i++) {
                 unsigned s = pred_slots[i];
                 if (s == 0xFFFFFFFFu || s >= slotToPointId.size()) {
@@ -845,8 +846,8 @@ void FdaExecutor::computeAllRecall() {
     if (count > 0) {
         stats.totalRecall10 = total;
         printf("\n=== Profile summary (over all %lu queries) ===\n", count);
-        printf("Avg GT composition: LTI=%.2f/10  RW=%.2f/10\n",
-               sumGtLti / count, sumGtRw / count);
+        printf("Avg GT composition: LTI=%.2f/%u  RW=%.2f/%u\n",
+               sumGtLti / count, k, sumGtRw / count, k);
         printf("Avg hits:          LTI=%.2f/%.2f (%.1f%%)  RW=%.2f/%.2f (%.1f%%)\n",
                sumHitLti / count, sumGtLti / count,
                (sumGtLti > 0 ? 100.0 * sumHitLti / sumGtLti : 0.0),

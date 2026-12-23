@@ -42,9 +42,10 @@ struct UnifiedGraph {
     uint8_t*  d_locks;        // [capacity] — uint8 binary lock per node
     unsigned* d_deleted;      // [capacity] — per-slot flag (0 = live, 1 = deleted)
 
-    // Per-node "P extra slots" additions-scratch, shared across phased ops:
-    //   INSERT: holds REVERSE edges (back-edges nbr→new) before the R+P→R prune.
-    //   DELETE: holds FORWARD additions (z→C_z, y→w) from Algo-5 repair.
+    // Per-node "P extra slots" additions-scratch, used by the IP-DiskANN delete
+    // (DELIP=1 builds) for FORWARD additions (z→C_z, y→w) from Algo-5 repair; not
+    // allocated otherwise. INSERT keeps its reverse-edge candidates batch-local
+    // (InsertBuffers), at most insertBatch × R of them.
     // Named generically (not "rev") because the additions are reverse edges only
     // in the insert phase; in delete they are forward edges.
     unsigned* d_addScratch;      // [capacity × P_EXTRA] — appended neighbor candidates
@@ -63,7 +64,9 @@ struct UnifiedGraph {
 };
 
 // Lifecycle.
-void allocateUnifiedGraph(UnifiedGraph* g, unsigned capacity, unsigned dirtyCap);
+// perNodeScratch: allocate d_addScratch / d_addScratchCount / d_dirtyMark
+// (capacity-sized; only the IP-DiskANN delete needs them).
+void allocateUnifiedGraph(UnifiedGraph* g, unsigned capacity, unsigned dirtyCap, bool perNodeScratch);
 void freeUnifiedGraph(UnifiedGraph* g);
 
 // Load a pre-built Vamana graph (baseline R-slot layout) into slots [0, numPoints).

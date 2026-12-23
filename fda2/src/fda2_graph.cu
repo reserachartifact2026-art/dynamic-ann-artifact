@@ -4,7 +4,7 @@
 
 namespace fda2 {
 
-void allocateUnifiedGraph(UnifiedGraph* g, unsigned capacity, unsigned dirtyCap) {
+void allocateUnifiedGraph(UnifiedGraph* g, unsigned capacity, unsigned dirtyCap, bool perNodeScratch) {
     size_t graphBytes = (size_t)capacity * graphEntrySize;
     gpuErrchk(cudaMalloc(&g->d_graph, graphBytes));
     gpuErrchk(cudaMemset(g->d_graph, 0, graphBytes));
@@ -18,16 +18,20 @@ void allocateUnifiedGraph(UnifiedGraph* g, unsigned capacity, unsigned dirtyCap)
     gpuErrchk(cudaMalloc(&g->d_deleted, (size_t)capacity * sizeof(unsigned)));
     gpuErrchk(cudaMemset(g->d_deleted, 0, (size_t)capacity * sizeof(unsigned)));
 
-    // Reverse-edge P-scratch.
-    gpuErrchk(cudaMalloc(&g->d_addScratch, (size_t)capacity * P_EXTRA * sizeof(unsigned)));
-    gpuErrchk(cudaMalloc(&g->d_addScratchCount, (size_t)capacity * sizeof(unsigned)));
-    gpuErrchk(cudaMemset(g->d_addScratchCount, 0, (size_t)capacity * sizeof(unsigned)));
+    g->d_addScratch = nullptr;
+    g->d_addScratchCount = nullptr;
+    g->d_dirtyMark = nullptr;
+    if (perNodeScratch) {
+        gpuErrchk(cudaMalloc(&g->d_addScratch, (size_t)capacity * P_EXTRA * sizeof(unsigned)));
+        gpuErrchk(cudaMalloc(&g->d_addScratchCount, (size_t)capacity * sizeof(unsigned)));
+        gpuErrchk(cudaMemset(g->d_addScratchCount, 0, (size_t)capacity * sizeof(unsigned)));
+        gpuErrchk(cudaMalloc(&g->d_dirtyMark, (size_t)capacity * sizeof(uint8_t)));
+        gpuErrchk(cudaMemset(g->d_dirtyMark, 0, (size_t)capacity * sizeof(uint8_t)));
+    }
 
     gpuErrchk(cudaMalloc(&g->d_dirtyList, (size_t)dirtyCap * sizeof(unsigned)));
     gpuErrchk(cudaMalloc(&g->d_dirtyCount, sizeof(unsigned)));
     gpuErrchk(cudaMemset(g->d_dirtyCount, 0, sizeof(unsigned)));
-    gpuErrchk(cudaMalloc(&g->d_dirtyMark, (size_t)capacity * sizeof(uint8_t)));
-    gpuErrchk(cudaMemset(g->d_dirtyMark, 0, (size_t)capacity * sizeof(uint8_t)));
 
     g->dirtyCap   = dirtyCap;
     g->numPoints  = 0;

@@ -67,6 +67,8 @@ typedef enum { INIT, PRUNED, NEIGHBOR } NodeState;
 #endif
 using GVEC = FDA2_STORE_T;
 
+static_assert((D * sizeof(GVEC)) % sizeof(unsigned) == 0,
+              "D*sizeof(FDA2_STORE_T) must be a multiple of 4 so the degree/neighbour words stay 4-byte aligned");
 const size_t graphEntrySize = D*sizeof(GVEC) + sizeof(unsigned) + R*sizeof(unsigned);
 const unsigned reverseIndexEntrySize = (MAX_REVERSE_INDEX_ENTRIES + 1) * sizeof(unsigned);
 

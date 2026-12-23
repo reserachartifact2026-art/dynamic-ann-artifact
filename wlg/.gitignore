@@ -1,0 +1,31 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.env
+
+# Output directories
+output/
+workload_output/
+benchmark_output/
+
+# Data files
+*.npy
+*.fvecs
+*.bvecs
+*.ivecs
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Jupyter
+.ipynb_checkpoints/

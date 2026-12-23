@@ -1,6 +1,8 @@
+// CUB must come before vamana.h (pulled in via fda2_insert.h): vamana.h #defines N, D and R.
+#include <cub/cub.cuh>
+
 #include "fda2_insert.h"
 #include "fda2_prune.cuh"
-#include "fda2_locks.cuh"   // atomicCAS_u8 for the dirty-list dedup mark
 #include <cstring>
 #include <cstdio>
 
@@ -11,7 +13,7 @@ namespace fda2 {
 // ============================================================================
 // Buffers
 // ============================================================================
-void allocateInsertBuffers(InsertBuffers* b, unsigned maxBatch) {
+void allocateInsertBuffers(InsertBuffers* b, unsigned maxBatch, unsigned greedyBatch) {
     b->maxBatch = maxBatch;
     gpuErrchk(cudaMallocHost(&b->h_vectors,  (size_t)maxBatch * D * sizeof(GVEC)));
     gpuErrchk(cudaMallocHost(&b->h_pointIds, (size_t)maxBatch * sizeof(unsigned)));
@@ -23,7 +25,26 @@ void allocateInsertBuffers(InsertBuffers* b, unsigned maxBatch) {
     gpuErrchk(cudaMalloc(&b->d_revSrc, (size_t)maxBatch * R * sizeof(unsigned)));
     gpuErrchk(cudaMalloc(&b->d_revDst, (size_t)maxBatch * R * sizeof(unsigned)));
     gpuErrchk(cudaMalloc(&b->d_revCount, sizeof(unsigned)));
-    allocateGreedySearchBuffers(&b->gsBuffers, maxBatch);
+    // Batch-local reverse-edge candidates: the (target, source) pairs sorted by
+    // target, one run per dirty target (replaces a capacity x P scratch).
+    const size_t maxPairs = (size_t)maxBatch * R;
+    gpuErrchk(cudaMalloc(&b->d_revSrcSorted, maxPairs * sizeof(unsigned)));
+    gpuErrchk(cudaMalloc(&b->d_revDstSorted, maxPairs * sizeof(unsigned)));
+    gpuErrchk(cudaMalloc(&b->d_runLen, maxPairs * sizeof(unsigned)));
+    gpuErrchk(cudaMalloc(&b->d_runOff, maxPairs * sizeof(unsigned)));
+    size_t sortBytes = 0, rleBytes = 0, scanBytes = 0;
+    gpuErrchk(cub::DeviceRadixSort::SortPairs(nullptr, sortBytes, b->d_revSrc, b->d_revSrcSorted,
+                                              b->d_revDst, b->d_revDstSorted, (int)maxPairs));
+    gpuErrchk(cub::DeviceRunLengthEncode::Encode(nullptr, rleBytes, b->d_revSrcSorted, b->d_revSrc,
+                                                 b->d_runLen, b->d_revCount, (int)maxPairs));
+    gpuErrchk(cub::DeviceScan::ExclusiveSum(nullptr, scanBytes, b->d_runLen, b->d_runOff, (int)maxPairs));
+    b->cubTmpBytes = sortBytes > rleBytes ? sortBytes : rleBytes;
+    if (scanBytes > b->cubTmpBytes) b->cubTmpBytes = scanBytes;
+    gpuErrchk(cudaMalloc(&b->d_cubTmp, b->cubTmpBytes + 1));
+    gpuErrchk(cudaMallocHost(&b->h_revCount, sizeof(unsigned)));
+    // Sized for the larger of the insert and query batches: the search phase
+    // borrows these (see allocateSearchBuffers), as the phases never overlap.
+    allocateGreedySearchBuffers(&b->gsBuffers, greedyBatch > maxBatch ? greedyBatch : maxBatch);
     b->allocated = true;
 }
 
@@ -38,6 +59,12 @@ void freeInsertBuffers(InsertBuffers* b) {
     cudaFree(b->d_revSrc);
     cudaFree(b->d_revDst);
     cudaFree(b->d_revCount);
+    cudaFree(b->d_revSrcSorted);
+    cudaFree(b->d_revDstSorted);
+    cudaFree(b->d_runLen);
+    cudaFree(b->d_runOff);
+    cudaFree(b->d_cubTmp);
+    cudaFreeHost(b->h_revCount);
     freeGreedySearchBuffers(&b->gsBuffers);
     b->allocated = false;
 }
@@ -111,7 +138,9 @@ __global__ void robustPruneForwardKernel(
     if (total > MAX_PARENTS_PERQUERY) total = MAX_PARENTS_PERQUERY;
 
     // Single common RobustPrune (BANG exact-distance style: dists + sort + α-RNG).
-    robustPruneBANG(d_graph, anchorVec, cands, dists, total, alpha, R,
+    // MAX_PARENTS_PERQUERY is already required power-of-2 (see vamana.h), so
+    // it's used directly as the bitonic sort's padded capacity.
+    robustPruneBANG<MAX_PARENTS_PERQUERY>(d_graph, anchorVec, cands, dists, total, alpha, R,
                     selected, &nSel, &reject);
 
     // Write forward adjacency.
@@ -150,44 +179,16 @@ __global__ void collectReverseEdgesKernel(uint8_t* d_graph,
 }
 
 // ============================================================================
-// Step 3b: atomic append of reverse-edge candidates into the P-scratch.
-// One thread per (target, source) pair. "Multiple threads will append entries
-// in a synchronized manner using atomic operations."
-//   slot = atomicAdd(addScratchCount[target]); if slot < P_EXTRA write source.
-// Each target that receives ≥1 candidate is added to the dirty list exactly
-// once (atomicCAS on the dedup mark) so the prune pass only touches it once.
+// Step 3b: group the reverse-edge candidates by target (host side, insertBatch):
+// sort the (target, source) pairs by target, run-length encode the targets into
+// the dirty list, prefix-sum the run lengths into candidate offsets. Each dirty
+// target is pruned once, with up to P_EXTRA of its candidates (the first ones in
+// the stable sort order), as with the former capacity x P scratch.
 // ============================================================================
-__global__ void appendReverseCandsKernel(
-    unsigned* d_addScratch,        // [capacity × P_EXTRA]
-    unsigned* d_addScratchCount,   // [capacity]
-    uint8_t*  d_dirtyMark,      // [capacity]
-    unsigned* d_dirtyList,      // [dirtyCap]
-    unsigned* d_dirtyCount,
-    unsigned  dirtyCap,
-    const unsigned* d_revSrc,
-    const unsigned* d_revDst,
-    const unsigned* d_revCount)
-{
-    unsigned pairIdx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pairIdx >= *d_revCount) return;
 
-    unsigned target = d_revSrc[pairIdx];
-    unsigned source = d_revDst[pairIdx];
-    if (target == source) return;
-
-    unsigned slot = atomicAdd(&d_addScratchCount[target], 1u);
-    if (slot < P_EXTRA) {
-        d_addScratch[(size_t)target * P_EXTRA + slot] = source;
-    } else {
-        atomicSub(&d_addScratchCount[target], 1u);   // overflow: drop this candidate
-    }
-
-    // Register target in the dirty list once.
-    uint8_t prev = atomicCAS_u8(&d_dirtyMark[target], 0u, 1u);
-    if (prev == 0u) {
-        unsigned di = atomicAdd(d_dirtyCount, 1u);
-        if (di < dirtyCap) d_dirtyList[di] = target;
-    }
+__global__ void capCandidatesKernel(unsigned* d_runLen, const unsigned* d_numRuns) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < *d_numRuns && d_runLen[i] > P_EXTRA) d_runLen[i] = P_EXTRA;
 }
 
 // ============================================================================
@@ -196,14 +197,13 @@ __global__ void appendReverseCandsKernel(
 //   if |candidates| ≤ R → keep all (no prune)
 //   else                → sort by dist(u, c) ascending, single common
 //                         RobustPrune → R
-// Resets addScratchCount[u] and dirtyMark[u].
 // ============================================================================
 __global__ void pruneAddScratchKernel(
     uint8_t*  d_graph,
     const unsigned* d_deleted,
-    unsigned* d_addScratch,
-    unsigned* d_addScratchCount,
-    uint8_t*  d_dirtyMark,
+    const unsigned* d_candSrc,     // sources, grouped by target
+    const unsigned* d_candOff,     // [dirty] first candidate of dirty target b
+    const unsigned* d_candLen,     // [dirty] number of candidates of dirty target b
     const unsigned* d_dirtyList,
     const unsigned* d_dirtyCount,
     float alpha)
@@ -212,11 +212,8 @@ __global__ void pruneAddScratchKernel(
     if (b >= *d_dirtyCount) return;
     unsigned u = d_dirtyList[b];
 
-    // Defensive: a deleted node needs no maintenance. Just reset scratch.
-    if (d_deleted && d_deleted[u]) {
-        if (threadIdx.x == 0) { d_addScratchCount[u] = 0; d_dirtyMark[u] = 0; }
-        return;
-    }
+    // Defensive: a deleted node needs no maintenance.
+    if (d_deleted && d_deleted[u]) return;
 
     uint8_t* entry = d_graph + (size_t)u * graphEntrySize;
     const GVEC* uVec = (const GVEC*)entry;
@@ -225,12 +222,18 @@ __global__ void pruneAddScratchKernel(
     unsigned degU = *degPtr;
     if (degU > R) degU = R;
 
-    unsigned scratchN = d_addScratchCount[u];
+    const unsigned* scratch = d_candSrc + d_candOff[b];
+    unsigned scratchN = d_candLen[b];
     if (scratchN > P_EXTRA) scratchN = P_EXTRA;
 
     constexpr unsigned MAX_C = R + P_EXTRA;
-    __shared__ unsigned cands[MAX_C];
-    __shared__ float    dists[MAX_C];
+    // SORT_CAP: bitonic sort needs a power-of-two-sized scratch >= MAX_C; for
+    // the default config (R=64, P_EXTRA=64) MAX_C is already 128 (a power of
+    // two), so this adds no shared-memory cost. Only a non-default P_EXTRA
+    // that leaves MAX_C non-power-of-two grows the arrays (still safe).
+    constexpr unsigned SORT_CAP = fda2NextPow2(MAX_C);
+    __shared__ unsigned cands[SORT_CAP];
+    __shared__ float    dists[SORT_CAP];
     __shared__ unsigned nCands;
     __shared__ unsigned selected[R];
     __shared__ unsigned nSel;
@@ -254,7 +257,7 @@ __global__ void pruneAddScratchKernel(
     // Single-thread dedup loop — small (≤ P_EXTRA).
     if (threadIdx.x == 0) {
         for (unsigned i = 0; i < scratchN; i++) {
-            unsigned src = d_addScratch[(size_t)u * P_EXTRA + i];
+            unsigned src = scratch[i];
             if (src == u) continue;
             bool dup = false;
             for (unsigned c = 0; c < nCands && c < MAX_C; c++) {
@@ -272,20 +275,18 @@ __global__ void pruneAddScratchKernel(
         if (threadIdx.x == 0) *degPtr = total;
         __syncthreads();
         for (unsigned i = threadIdx.x; i < total; i += blockDim.x) nbrPtr[i] = cands[i];
-        if (threadIdx.x == 0) { d_addScratchCount[u] = 0; d_dirtyMark[u] = 0; }
         return;
     }
 
     // Cache u's vector, then single common RobustPrune → R (BANG style).
     for (unsigned d = threadIdx.x; d < D; d += blockDim.x) anchorVec[d] = uVec[d];
     __syncthreads();
-    robustPruneBANG(d_graph, anchorVec, cands, dists, total, alpha, R,
+    robustPruneBANG<SORT_CAP>(d_graph, anchorVec, cands, dists, total, alpha, R,
                     selected, &nSel, &reject);
 
     if (threadIdx.x == 0) *degPtr = nSel;
     __syncthreads();
     for (unsigned i = threadIdx.x; i < nSel; i += blockDim.x) nbrPtr[i] = selected[i];
-    if (threadIdx.x == 0) { d_addScratchCount[u] = 0; d_dirtyMark[u] = 0; }
 }
 
 // ============================================================================
@@ -298,9 +299,13 @@ unsigned insertBatch(UnifiedGraph* g,
                      unsigned        searchL,
                      float           alpha,
                      InsertBuffers*  bufs,
-                     cudaStream_t    stream)
+                     cudaStream_t    stream,
+                     ReverseCsr*     rcsr)
 {
     if (batchSize == 0) return 0;
+
+    // The reverse graph must describe the graph before this batch touches it.
+    if (rcsr) rcsrInsertBegin(rcsr, g, stream);
 
     // Greedy entry point: always the current (live) medoid.
     setRuntimeMedoid(g->medoid, stream);
@@ -343,32 +348,45 @@ unsigned insertBatch(UnifiedGraph* g,
         g->d_graph, bufs->d_pointIds, batchSize,
         bufs->d_revSrc, bufs->d_revDst, bufs->d_revCount);
 
-    // Step 3b: atomic append into the P-scratch + build the dirty list.
+    // Step 3b: group the candidates by target; the targets become the dirty list.
+    gpuErrchk(cudaMemcpyAsync(bufs->h_revCount, bufs->d_revCount, sizeof(unsigned),
+                              cudaMemcpyDeviceToHost, stream));
+    gpuErrchk(cudaStreamSynchronize(stream));
+    const int nPairs = (int)*bufs->h_revCount;
     gpuErrchk(cudaMemsetAsync(g->d_dirtyCount, 0, sizeof(unsigned), stream));
-    {
-        unsigned maxPairs = batchSize * R;
-        unsigned threads = 256;
-        unsigned blocks  = (maxPairs + threads - 1) / threads;
-        appendReverseCandsKernel<<<blocks, threads, 0, stream>>>(
-            g->d_addScratch, g->d_addScratchCount,
-            g->d_dirtyMark, g->d_dirtyList, g->d_dirtyCount, g->dirtyCap,
-            bufs->d_revSrc, bufs->d_revDst, bufs->d_revCount);
+    if (nPairs > 0) {
+        size_t bytes = bufs->cubTmpBytes;
+        gpuErrchk(cub::DeviceRadixSort::SortPairs(bufs->d_cubTmp, bytes, bufs->d_revSrc, bufs->d_revSrcSorted,
+                                                  bufs->d_revDst, bufs->d_revDstSorted, nPairs, 0,
+                                                  (int)(sizeof(unsigned) * 8), stream));
+        bytes = bufs->cubTmpBytes;
+        gpuErrchk(cub::DeviceRunLengthEncode::Encode(bufs->d_cubTmp, bytes, bufs->d_revSrcSorted, g->d_dirtyList,
+                                                     bufs->d_runLen, g->d_dirtyCount, nPairs, stream));
+        bytes = bufs->cubTmpBytes;
+        gpuErrchk(cub::DeviceScan::ExclusiveSum(bufs->d_cubTmp, bytes, bufs->d_runLen, bufs->d_runOff, nPairs,
+                                                stream));
+        // At most P_EXTRA candidates per target, as with the former per-node scratch.
+        capCandidatesKernel<<<(nPairs + 255) / 256, 256, 0, stream>>>(bufs->d_runLen, g->d_dirtyCount);
     }
 
     // Step 4: prune affected adjacency lists R+P → R (one block per dirty node).
     // dirtyCount ≤ batchSize × R; launch that many blocks (kernel self-guards
     // against b ≥ *d_dirtyCount, so an upper-bound launch is safe).
-    {
-        unsigned maxDirty = batchSize * R;
-        if (maxDirty > g->dirtyCap) maxDirty = g->dirtyCap;
-        pruneAddScratchKernel<<<maxDirty, BLOCK_D, 0, stream>>>(
-            g->d_graph, g->d_deleted,
-            g->d_addScratch, g->d_addScratchCount,
-            g->d_dirtyMark, g->d_dirtyList, g->d_dirtyCount,
-            alpha);
-    }
-
+    unsigned maxDirty = batchSize * R;
+    if (maxDirty > g->dirtyCap) maxDirty = g->dirtyCap;
+    // Compressed reverse graph: copy the rows the prune may rewrite (step 1 of the unlink flow).
+    if (rcsr) rcsrInsertSnapshot(rcsr, g, maxDirty, stream);
+    pruneAddScratchKernel<<<maxDirty, BLOCK_D, 0, stream>>>(
+        g->d_graph, g->d_deleted,
+        bufs->d_revDstSorted, bufs->d_runOff, bufs->d_runLen,
+        g->d_dirtyList, g->d_dirtyCount,
+        alpha);
     gpuErrchk(cudaGetLastError());
+
+    // Step 5 (compressed reverse graph only): compare the pruned rows with the copy,
+    // unlink every changed entry, then apply/dedupe/link and commit a delta CSR.
+    if (rcsr) rcsrInsertCommit(rcsr, g, bufs->d_pointIds, batchSize, g->numPoints + batchSize, maxDirty, stream);
+
     return batchSize;
 }
 

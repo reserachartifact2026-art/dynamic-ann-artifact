@@ -117,6 +117,63 @@ void blockAlphaRNG(
 }
 
 // ============================================================================
+// fda2NextPow2 — smallest power of two >= x, evaluated at compile time when x
+// is a compile-time constant (e.g. R + P_EXTRA). Used to size the bitonic
+// sort's padded scratch capacity below.
+// ============================================================================
+__device__ constexpr unsigned fda2NextPow2(unsigned x, unsigned p = 1u) {
+    return p >= x ? p : fda2NextPow2(x, p << 1);
+}
+
+// Floor(log2(x)) — same recursive-constexpr idiom as baseline_src's
+// log2_floor, duplicated here (own namespace) to stay self-contained.
+__device__ constexpr unsigned fda2Log2Floor(unsigned x) {
+    return x <= 1u ? 0u : 1u + fda2Log2Floor(x >> 1);
+}
+
+// ============================================================================
+// fda2BitonicSort<Capacity> — block-parallel ascending sort of
+// (ids[0..length), dists[0..length)) by dists. `Capacity` (compile-time, a
+// power of two, >= length) is the padded scratch size backing both arrays;
+// slots [length,Capacity) are filled with sentinels (id=0xFFFFFFFF,
+// dist=FLT_MAX) so real elements — always finite and < the sentinel — end up
+// in the first `length` sorted slots exactly as before. Same algorithm as
+// baseline_src's bitonicSortFused (proven, used by the fused greedy kernel),
+// duplicated here (self-contained header, own namespace) rather than linked
+// cross-TU. This is a block-cooperative, drop-in replacement for a thread-0
+// insertion sort — same postcondition, removes the O(total^2) serial
+// bottleneck that ran on a single thread while the rest of the block idled.
+// ============================================================================
+template<unsigned Capacity>
+__device__ __forceinline__
+void fda2BitonicSort(unsigned length, unsigned* ids, float* dists)
+{
+    for (unsigned i = length + threadIdx.x; i < Capacity; i += blockDim.x) {
+        dists[i] = 3.402823466e+38f;   // FLT_MAX
+        ids[i]   = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+    constexpr unsigned numStages = fda2Log2Floor(Capacity);
+    for (unsigned sortLen = 0; sortLen < numStages; sortLen++) {
+        for (int bitonicLen = (int)sortLen; bitonicLen >= 0; bitonicLen--) {
+            unsigned bitonicLenVal  = 1u << bitonicLen;
+            unsigned bitonicLenMask = ~(bitonicLenVal - 1u);
+            for (unsigned t = threadIdx.x; t < Capacity / 2; t += blockDim.x) {
+                unsigned ind     = t + (t & bitonicLenMask);
+                unsigned partner = ind + bitonicLenVal;
+                bool descending  = (t >> sortLen) & 0x1u;
+                bool shouldSwap  = (dists[ind] > dists[partner]) != descending;
+                if (shouldSwap) {
+                    float    td = dists[ind]; dists[ind] = dists[partner]; dists[partner] = td;
+                    unsigned ti = ids[ind];   ids[ind]   = ids[partner];   ids[partner]   = ti;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ============================================================================
 // robustPruneBANG — the single common RobustPrune, BANG exact-distance style.
 //
 // This is the fast replacement for the (l2DistBlock + blockAlphaRNG) path. The
@@ -129,15 +186,19 @@ void blockAlphaRNG(
 // Does the whole prune: (1) anchor↔candidate distances, (2) sort ascending,
 // (3) α-RNG occlusion → up to `maxSelect` survivors.
 //
+//   Capacity   — template param: the padded capacity backing cands/dists
+//                (compile-time, power of two, >= the caller's true candidate
+//                cap e.g. R+P_EXTRA or MAX_PARENTS_PERQUERY)
 //   anchorVec  — [D] anchor vector, readable by all threads (shared mem)
-//   cands      — [total] candidate IDs (shared); reordered in place by the sort
-//   dists      — [total] scratch for anchor distances (shared)
+//   cands      — [Capacity] candidate IDs (shared); reordered in place by the sort
+//   dists      — [Capacity] scratch for anchor distances (shared)
 //   selected   — [maxSelect] survivor output (shared)
 //   p_nSel     — survivor count (shared, output)
 //   p_reject   — per-iteration reject flag (shared scratch)
 //
 // Postcondition: *p_nSel survivors in selected[0..*p_nSel), ascending distance.
 // ============================================================================
+template<unsigned Capacity>
 __device__ __forceinline__
 void robustPruneBANG(
     const uint8_t* d_graph,
@@ -160,16 +221,13 @@ void robustPruneBANG(
     }
     __syncthreads();
 
-    // (2) sort candidates ascending by distance (thread 0; total is small).
-    if (threadIdx.x == 0) {
-        for (unsigned a = 1; a < total; a++) {
-            unsigned cid = cands[a]; float cd = dists[a];
-            int j = (int)a - 1;
-            while (j >= 0 && dists[j] > cd) { cands[j+1] = cands[j]; dists[j+1] = dists[j]; j--; }
-            cands[j+1] = cid; dists[j+1] = cd;
-        }
-        *p_nSel = 0;
-    }
+    // (2) sort candidates ascending by distance — block-parallel bitonic sort
+    // (was a thread-0-only insertion sort; total can be up to Capacity, so
+    // that serialized O(total^2) compare-swaps on one thread while the rest
+    // of the block idled). Sentinels padded beyond `total` sort to the end,
+    // so cands[0..total) still holds exactly the real candidates ascending.
+    fda2BitonicSort<Capacity>(total, cands, dists);
+    if (threadIdx.x == 0) *p_nSel = 0;
     __syncthreads();
 
     // (3) α-RNG with BANG-style parallel occlusion — one thread per selected node

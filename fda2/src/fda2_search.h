@@ -21,6 +21,7 @@ struct SearchBuffers {
     unsigned* h_qIdx;          // [qbs] pinned host mirror
     unsigned  maxBatch;
     bool      allocated;
+    bool      sharedGs;        // gsBuffers borrowed from the insert phase (not owned)
 };
 
 // Gather query vectors d_allQueryVecs[h_indices[i]] → sb->d_queryVecs[i] using a
@@ -29,7 +30,10 @@ struct SearchBuffers {
 void gatherQueries(const float* d_allQueryVecs, SearchBuffers* sb,
                    const unsigned* h_indices, unsigned bs, cudaStream_t stream);
 
-void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs);
+// shared: greedy-search buffers to borrow (the insert phase's; phases never
+// overlap, and the greedy search clears what it uses on every call); nullptr
+// allocates its own.
+void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs, const GreedySearchBuffers* shared = nullptr);
 void freeSearchBuffers(SearchBuffers* sb);
 
 // ============================================================================

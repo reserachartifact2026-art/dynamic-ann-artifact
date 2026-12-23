@@ -16,7 +16,7 @@ void Stats::print() const {
     if (inserts) printf("  Insert: %.3f ms (%.1f ins/sec)\n", insertMs, inserts / (insertMs/1000.0));
     if (deletes) printf("  Delete: %.3f ms (%.1f del/sec)\n", deleteMs, deletes / (deleteMs/1000.0));
     if (queries) printf("  Search: %.3f ms (%.1f q/sec)\n", searchMs, queries / (searchMs/1000.0));
-    if (queries) printf("  10-recall@10: %.2f%% (compute %.1f ms)\n", recall10 / queries, recallComputeMs);
+    if (queries) printf("  Recall@%u: %.2f%% (compute %.1f ms)\n", k, recall10 / queries, recallComputeMs);
 }
 
 Executor::Executor(uint8_t* h_initialGraph, unsigned numBasePoints_, unsigned medoidId,
@@ -24,8 +24,10 @@ Executor::Executor(uint8_t* h_initialGraph, unsigned numBasePoints_, unsigned me
                    unsigned searchL_, unsigned k_, float alpha_,
                    unsigned insertBatchSize_, unsigned queryBatchSize_, unsigned deleteBatchSize_,
                    float* h_queries, unsigned numQueries,
-                   unsigned* h_groundtruth_, unsigned gtK_)
-    : numBasePoints(numBasePoints_),
+                   unsigned* h_groundtruth_, unsigned gtK_,
+                   bool compressedReverseGraph)
+    : useRcsr(compressedReverseGraph),
+      numBasePoints(numBasePoints_),
       searchL(searchL_), k(k_), alpha(alpha_),
       insertBatchSize(insertBatchSize_), queryBatchSize(queryBatchSize_),
       deleteBatchSize(deleteBatchSize_),
@@ -36,8 +38,16 @@ Executor::Executor(uint8_t* h_initialGraph, unsigned numBasePoints_, unsigned me
     // Algorithm-5 DELETE updates both p's in-neighbors AND candidate vertices,
     // whose distinct count can exceed deleteBatchSize*R. Cap = capacity (a node
     // can be dirty at most once) covers both ops and can never overflow.
+    stats.k = k_;
+#ifdef FDA2_DELETE_IP
     unsigned dirtyCap = capacity;
-    allocateUnifiedGraph(&g, capacity, dirtyCap);
+    const bool perNodeScratch = true;   // the IP-DiskANN delete stages forward additions there
+#else
+    // Only inserts use the dirty list: at most insertBatchSize x R targets per batch.
+    unsigned dirtyCap = insertBatchSize * R;
+    const bool perNodeScratch = false;
+#endif
+    allocateUnifiedGraph(&g, capacity, dirtyCap, perNodeScratch);
     loadGraphFromHost(&g, h_initialGraph, numBasePoints, medoidId);
 
     setRuntimeMedoid(medoidId, 0);
@@ -57,16 +67,28 @@ Executor::Executor(uint8_t* h_initialGraph, unsigned numBasePoints_, unsigned me
     } else d_allQueryVecs = nullptr;
 
     gpuErrchk(cudaStreamCreate(&stream));
-    allocateInsertBuffers(&insertBufs, insertBatchSize);
-    allocateDeleteBuffers(&deleteBufs, deleteBatchSize);
-    allocateSearchBuffers(&searchBufs, queryBatchSize);
+    allocateInsertBuffers(&insertBufs, insertBatchSize, queryBatchSize);
+#ifdef FDA2_DELETE_IP
+    allocateDeleteBuffers(&deleteBufs, deleteBatchSize, capacity);
+#else
+    if (useRcsr) rcsrInit(&rcsr, &g, insertBatchSize, stream);
+    else allocateCagraDeleteBuffers(&deleteBufs, deleteBatchSize, capacity);
+#endif
+    // Insert and search never run at the same time: one set of greedy buffers
+    // (bloom filters ~400 KB per query) serves both.
+    allocateSearchBuffers(&searchBufs, queryBatchSize, &insertBufs.gsBuffers);
 }
 
 Executor::~Executor() {
     freeUnifiedGraph(&g);
     if (d_allQueryVecs) cudaFree(d_allQueryVecs);
     freeInsertBuffers(&insertBufs);
+#ifdef FDA2_DELETE_IP
     freeDeleteBuffers(&deleteBufs);
+#else
+    if (useRcsr) rcsrFree(&rcsr);
+    else freeCagraDeleteBuffers(&deleteBufs);
+#endif
     freeSearchBuffers(&searchBufs);
     cudaStreamDestroy(stream);
 }
@@ -99,7 +121,8 @@ void Executor::flushInserts() {
             slotToPointId[slot] = pid;
         }
         const float* vp = pendInsVecs.data() + (size_t)offset * D;
-        insertBatch(&g, vp, slots.data(), room, searchL, alpha, &insertBufs, stream);
+        insertBatch(&g, vp, slots.data(), room, searchL, alpha, &insertBufs, stream,
+                    useRcsr ? &rcsr : nullptr);
         g.numPoints += room;
         offset += room;
     }
@@ -152,7 +175,12 @@ void Executor::flushDeletes() {
     while (off < total) {
         unsigned room = total - off;
         if (room > deleteBatchSize) room = deleteBatchSize;
+#ifdef FDA2_DELETE_IP
         deleteBatch(&g, slots.data() + off, room, searchL, alpha, &deleteBufs, stream);
+#else
+        if (useRcsr) rcsrDeleteBatch(&g, slots.data() + off, room, &rcsr, stream);
+        else cagraDeleteBatch(&g, slots.data() + off, room, &deleteBufs, stream);
+#endif
         gpuErrchk(cudaStreamSynchronize(stream));
 
         // Update the host deleted mirror; if this chunk tombstoned the entry
@@ -192,7 +220,7 @@ void Executor::flushQueries() {
     // Gather query vectors with ONE index copy + one kernel (was a per-query
     // cudaMemcpyAsync loop — tens of ms of pure launch overhead per batch).
     gatherQueries(d_allQueryVecs, &searchBufs, pendQryIdx.data(), bs, stream);
-    searchBatch(&g, searchBufs.d_queryVecs, bs, k, searchL, &searchBufs, stream);
+    searchBatch(&g, searchBufs.d_queryVecs, bs, k, querySearchL ? querySearchL : searchL, &searchBufs, stream);
     gpuErrchk(cudaStreamSynchronize(stream));
 
     // End the search timer HERE — the recall bookkeeping below is pure
@@ -279,7 +307,7 @@ void Executor::computeAllRecall() {
     unsigned long baseFound=0, baseTot=0, insFound=0, insTot=0;
 
     unsigned __bidx = 0;  // MARKER:precall
-    printf("\n=== Per-batch recall (in workload order) ===\nbatch | avg recall@10\n"); fflush(stdout);
+    printf("\n=== Per-batch recall (in workload order) ===\nbatch | avg recall@%u\n", k); fflush(stdout);
     for (const auto& rb : deferredRecall) {
         unsigned bs = rb.queryIdxs.size();
         double __btot = 0.0;
@@ -367,6 +395,7 @@ void Executor::dumpAdjacencyDiagnostic() const {
     struct Acc { double deg=0, live=0, stale=0, baseN=0, insN=0; long n=0; };
     Acc acc[2];                         // [0]=active base node, [1]=active inserted node
     long liveBase=0, delBase=0, liveIns=0, delIns=0;
+    long selfEdges=0, dupEntries=0, oobEdges=0;   // structural-integrity counters (active nodes)
 
     for (unsigned s = 0; s < np; s++) {
         bool isBaseNode = (s < base);
@@ -381,7 +410,9 @@ void Executor::dumpAdjacencyDiagnostic() const {
         unsigned live=0, stale=0, bN=0, iN=0;
         for (unsigned i = 0; i < deg; i++) {
             unsigned nb = nbr[i];
-            if (nb >= g.capacity) continue;
+            if (nb >= g.capacity) { oobEdges++; continue; }
+            if (nb == s) selfEdges++;
+            for (unsigned j = 0; j < i; j++) if (nbr[j] == nb) { dupEntries++; break; }
             if (del[nb]) stale++; else live++;
             if (nb < base) bN++; else iN++;
         }
@@ -410,6 +441,34 @@ void Executor::dumpAdjacencyDiagnostic() const {
     pr("ACTIVE base nodes:",     acc[0]);
     pr("ACTIVE inserted nodes:", acc[1]);
     pr("ALL active nodes:",      all);
+    printf("  [INTEGRITY] self-edges=%ld  duplicate-entries=%ld  out-of-range=%ld  (active nodes; expect 0/0/0)\n",
+           selfEdges, dupEntries, oobEdges);
+    fflush(stdout);
+}
+
+
+// ---------------------------------------------------------------------------
+// Raw graph dump for offline graph-quality analysis (see header for layout).
+// ---------------------------------------------------------------------------
+void Executor::dumpGraphToFile(const char* path) const {
+    std::vector<uint8_t> hg((size_t)g.capacity * graphEntrySize);
+    gpuErrchk(cudaMemcpy(hg.data(), g.d_graph,
+                         (size_t)g.capacity * graphEntrySize, cudaMemcpyDeviceToHost));
+    std::vector<unsigned> del(g.capacity);
+    gpuErrchk(cudaMemcpy(del.data(), g.d_deleted,
+                         (size_t)g.capacity * sizeof(unsigned), cudaMemcpyDeviceToHost));
+
+    FILE* f = fopen(path, "wb");
+    if (!f) { printf("[GRAPH-DUMP] cannot open %s\n", path); return; }
+    unsigned hdr[8] = { 0x32474446u /*'FDG2'*/, g.capacity, g.numPoints,
+                        numBasePoints, g.medoid, (unsigned)D, (unsigned)R,
+                        (unsigned)sizeof(GVEC) };
+    fwrite(hdr, sizeof(unsigned), 8, f);
+    fwrite(hg.data(), 1, hg.size(), f);
+    fwrite(del.data(), sizeof(unsigned), del.size(), f);
+    fclose(f);
+    printf("[GRAPH-DUMP] wrote %s (capacity=%u numPoints=%u base=%u medoid=%u D=%d R=%d store=%zuB)\n",
+           path, g.capacity, g.numPoints, numBasePoints, g.medoid, D, R, sizeof(GVEC));
     fflush(stdout);
 }
 

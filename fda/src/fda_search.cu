@@ -26,12 +26,17 @@ __device__ unsigned long long g_paddingFilterSlots    = 0ULL;
 // ============================================================================
 // SearchBuffers lifecycle
 // ============================================================================
+// Output top-k + concat of up to 16 per-index top-k's, for k <= FDA_MAX_K.
+// (Was MAX_PARENTS_PERQUERY=512 slots: overflowed once (1+numIndexes)*k > 512, i.e. k=100 with >=5 indexes.)
+static constexpr unsigned FDA_MAX_K = 128;
+static constexpr unsigned TOPK_SLOTS_PER_QUERY = 17 * FDA_MAX_K;
+
 void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs) {
-    gpuErrchk(cudaMallocHost(&sb->h_topkIds,   (size_t)qbs * MAX_PARENTS_PERQUERY * sizeof(unsigned)));
-    gpuErrchk(cudaMallocHost(&sb->h_topkDists, (size_t)qbs * MAX_PARENTS_PERQUERY * sizeof(float)));
+    gpuErrchk(cudaMallocHost(&sb->h_topkIds,   (size_t)qbs * TOPK_SLOTS_PER_QUERY * sizeof(unsigned)));
+    gpuErrchk(cudaMallocHost(&sb->h_topkDists, (size_t)qbs * TOPK_SLOTS_PER_QUERY * sizeof(float)));
     gpuErrchk(cudaMallocHost(&sb->h_idxBuf,    (size_t)qbs * sizeof(unsigned)));
-    gpuErrchk(cudaMalloc(&sb->d_topkIds,        (size_t)qbs * MAX_PARENTS_PERQUERY * sizeof(unsigned)));
-    gpuErrchk(cudaMalloc(&sb->d_topkDists,      (size_t)qbs * MAX_PARENTS_PERQUERY * sizeof(float)));
+    gpuErrchk(cudaMalloc(&sb->d_topkIds,        (size_t)qbs * TOPK_SLOTS_PER_QUERY * sizeof(unsigned)));
+    gpuErrchk(cudaMalloc(&sb->d_topkDists,      (size_t)qbs * TOPK_SLOTS_PER_QUERY * sizeof(float)));
     gpuErrchk(cudaMalloc(&sb->d_queryVecs,      (size_t)qbs * D * sizeof(GVEC)));
     gpuErrchk(cudaMalloc(&sb->d_idxBuf,         (size_t)qbs * sizeof(unsigned)));
     gpuErrchk(cudaMalloc(&sb->d_visitedSets,
@@ -224,7 +229,7 @@ __global__ void mergeMultiIndexTopK(
     if (q >= bs) return;
     if (threadIdx.x != 0) return;
 
-    constexpr unsigned MAX_TOTAL = 64 * 16;       // up to 16 indexes × 64 k
+    constexpr unsigned MAX_TOTAL = 128 * 16;      // up to 16 indexes × 128 k
     unsigned ids[MAX_TOTAL];
     float    dists[MAX_TOTAL];
     unsigned total = numIndexes * k;
@@ -279,6 +284,7 @@ void searchUnified(
     cudaStream_t              stream)
 {
     if (bs == 0) return;
+    if (k > FDA_MAX_K) { fprintf(stderr, "searchUnified: k=%u > FDA_MAX_K=%u\n", k, FDA_MAX_K); exit(1); }
 
     // Indexes to search: LTI + each active Temp + (current RW if non-empty).
     unsigned numIndexes = 1 + idx->numActiveTemps + (idx->rwCount > 0 ? 1 : 0);

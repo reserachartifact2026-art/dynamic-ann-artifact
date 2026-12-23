@@ -166,7 +166,11 @@ int main(int argc, char** argv) {
             "P_EXTRA — default 64; override with make P=...)\n"
             "  --base-data: dataset base vectors (.fbin/.fvecs) — enables v11 batched/IDs-only workloads\n"
             "  --metric l2|cosine|ip: distance (default l2). cosine normalizes at load; ip uses the\n"
-            "           BANG extra-dim reduction (build the graph with D = real_dim+1 for ip).\n",
+            "           BANG extra-dim reduction (build the graph with D = real_dim+1 for ip).\n"
+            "  --reverse-graph auto|naive|csr: reverse graph of the CAGRA delete (default auto).\n"
+            "           naive = [capacity x R] slots rebuilt every delete batch; csr = compressed\n"
+            "           (reduced) CSR maintained by insert and delete, for 100M scale; auto = csr\n"
+            "           when capacity >= 50M slots, else naive. Not available with DELIP=1.\n",
             argv[0]);
         return 1;
     }
@@ -177,8 +181,10 @@ int main(int argc, char** argv) {
     const char* baseDataPath = nullptr;   // --base-data: enables v11 workload mode
     const char* dtypeArg     = nullptr;   // --dtype: float32|uint8|int8 (auto-detected if omitted)
     const char* metricArg    = nullptr;   // --metric: l2|cosine|ip (default l2)
+    const char* reverseArg   = "auto";    // --reverse-graph: auto|naive|csr
 
     unsigned searchL          = 100;
+    unsigned querySearchL     = 0;   // 0 = same as --searchL
     unsigned k                = 10;
     float    alpha            = 1.2f;
     // Larger batches saturate the GPU's SMs far better: at batch 10K, insert is
@@ -191,6 +197,7 @@ int main(int argc, char** argv) {
 
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--searchL") && i+1 < argc) searchL = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--query-searchL") && i+1 < argc) querySearchL = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--k") && i+1 < argc) k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--alpha") && i+1 < argc) alpha = atof(argv[++i]);
         else if (!strcmp(argv[i], "--insert-batch") && i+1 < argc) insertBatchSize = atoi(argv[++i]);
@@ -200,6 +207,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--base-data") && i+1 < argc) baseDataPath = argv[++i];
         else if (!strcmp(argv[i], "--dtype")     && i+1 < argc) dtypeArg     = argv[++i];
         else if (!strcmp(argv[i], "--metric")    && i+1 < argc) metricArg    = argv[++i];
+        else if (!strcmp(argv[i], "--reverse-graph") && i+1 < argc) reverseArg = argv[++i];
+    }
+    if (strcmp(reverseArg, "auto") && strcmp(reverseArg, "naive") && strcmp(reverseArg, "csr")) {
+        fprintf(stderr, "--reverse-graph must be auto, naive or csr (got %s)\n", reverseArg);
+        return 1;
     }
 
     metric::Metric met = metric::parse(metricArg);
@@ -257,6 +269,19 @@ int main(int argc, char** argv) {
 
     unsigned capacity = (unsigned)numBasePoints + numInserts + extraCap + insertBatchSize;
 
+    // The naive reverse graph alone is capacity x R x 4 B (25.6 GB at 100M, R = 64),
+    // which does not fit next to the graph at 100M scale; the compressed CSR does.
+    constexpr unsigned kCompressedReverseMinCapacity = 50000000;
+    bool compressedReverse = !strcmp(reverseArg, "csr") ||
+                             (!strcmp(reverseArg, "auto") && capacity >= kCompressedReverseMinCapacity);
+#ifdef FDA2_DELETE_IP
+    if (!strcmp(reverseArg, "csr")) {
+        fprintf(stderr, "--reverse-graph csr needs the CAGRA delete (build without DELIP=1)\n");
+        return 1;
+    }
+    compressedReverse = false;   // the IP-DiskANN delete keeps no reverse graph
+#endif
+
     unsigned medoidId = MEDOID;
     if (medoidId >= numBasePoints) {
         medoidId = (unsigned)numBasePoints / 2;
@@ -267,16 +292,23 @@ int main(int argc, char** argv) {
            searchL, k, alpha, capacity, numInserts, medoidId);
     printf("Batches: insert=%u query=%u delete=%u\n",
            insertBatchSize, queryBatchSize, deleteBatchSize);
+#ifndef FDA2_DELETE_IP
+    printf("Reverse graph: %s (--reverse-graph %s)\n",
+           compressedReverse ? "compressed CSR" : "naive", reverseArg);
+#endif
     fflush(stdout);
 
     fda2::Executor exec(h_graph, (unsigned)numBasePoints, medoidId, capacity,
                         searchL, k, alpha,
                         insertBatchSize, queryBatchSize, deleteBatchSize,
-                        h_queries, nq, h_gt, gtK);
+                        h_queries, nq, h_gt, gtK, compressedReverse);
+    if (querySearchL) { exec.setQuerySearchL(querySearchL); printf("Query-only searchL=%u (insert/delete searchL=%u)\n", querySearchL, searchL); }
     exec.runWorkload(events);
     exec.getStats().print();
     if (getenv("FDA2_ADJ_DIAG")) exec.dumpAdjacencyDiagnostic();
+    if (const char* gp = getenv("FDA2_DUMP_GRAPH")) exec.dumpGraphToFile(gp);
 
+#if 0  // debug-only output, disabled for benchmark runs
     {   // DEBUG: average greedy iterations, insert vs search
         extern long g_greedyIterSum[3]; extern long g_greedyCallCnt[3];
         auto avg = [](long s, long c){ return c ? (double)s / c : 0.0; };
@@ -284,6 +316,7 @@ int main(int argc, char** argv) {
                avg(g_greedyIterSum[0], g_greedyCallCnt[0]), g_greedyCallCnt[0],
                avg(g_greedyIterSum[1], g_greedyCallCnt[1]), g_greedyCallCnt[1]);
     }
+#endif
 
     free(h_graph);
     free(h_queries);

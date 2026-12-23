@@ -8,7 +8,7 @@ extern int g_greedyTag;   // DEBUG: defined (global scope) in baseline_src/greed
 
 namespace fda2 {
 
-void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs) {
+void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs, const GreedySearchBuffers* shared) {
     sb->maxBatch = qbs;
     gpuErrchk(cudaMalloc(&sb->d_topkIds,   (size_t)qbs * MAX_L * sizeof(unsigned)));
     gpuErrchk(cudaMalloc(&sb->d_topkDists, (size_t)qbs * MAX_L * sizeof(float)));
@@ -21,7 +21,9 @@ void allocateSearchBuffers(SearchBuffers* sb, unsigned qbs) {
                           (size_t)qbs * MAX_PARENTS_PERQUERY * sizeof(float)));
     gpuErrchk(cudaMalloc(&sb->d_qIdx, (size_t)qbs * sizeof(unsigned)));
     gpuErrchk(cudaMallocHost(&sb->h_qIdx, (size_t)qbs * sizeof(unsigned)));
-    allocateGreedySearchBuffers(&sb->gsBuffers, qbs);
+    sb->sharedGs = shared != nullptr;
+    if (shared) sb->gsBuffers = *shared;
+    else allocateGreedySearchBuffers(&sb->gsBuffers, qbs);
     sb->allocated = true;
 }
 
@@ -55,7 +57,7 @@ void freeSearchBuffers(SearchBuffers* sb) {
     cudaFree(sb->d_visitedSetDists);
     cudaFree(sb->d_qIdx);
     cudaFreeHost(sb->h_qIdx);
-    freeGreedySearchBuffers(&sb->gsBuffers);
+    if (!sb->sharedGs) freeGreedySearchBuffers(&sb->gsBuffers);
     sb->allocated = false;
 }
 
