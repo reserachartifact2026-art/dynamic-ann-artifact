@@ -1,14 +1,14 @@
-// freshbang_v11_driver.cpp — drive FreshBANG on v11 NeurIPS-style workloads.
+// grand_cagra_v11_driver.cpp — drive GrAND-CAGRA on v11 NeurIPS-style workloads.
 //
 // v11 vs v10: events are pretty-printed multi-line JSON, batched, and carry
 // only IDs (no embedded vectors). This driver loads the dataset base + query
 // vectors separately and gathers them by ID, using the shared v11 loader.
 //
-// build: see Makefile (links -lfreshbang). Needs v11_loader.hpp in include path.
+// build: see Makefile (links -lgrand_cagra). Needs v11_loader.hpp in include path.
 //
 // usage:
-//   ./freshbang_v11_driver <base> <query> <workload.jsonl> <conf.json>
-//        --cfg <freshbang.cfg> [--k 10] [--base-rows 500000]
+//   ./grand_cagra_v11_driver <base> <query> <workload.jsonl> <conf.json>
+//        --cfg <grand_cagra.cfg> [--k 10] [--base-rows 500000]
 //        [--slot-rows 1000000] [--metric l2|cosine|ip] [--max-cycles N]
 //        [--build | --load] [--dtype float|uint8]
 //
@@ -29,7 +29,7 @@
 //   (build + run in one invocation) used for 1M/10M.
 
 #include "v11_loader.hpp"
-#include "freshbang.hpp"
+#include "grand_cagra.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -53,7 +53,7 @@ int run(int argc, char** argv) {
     std::string basePath = argv[1], qPath = argv[2], wlPath = argv[3], confPath = argv[4];
     uint32_t k = 10, baseRows = 500000, slotRows = 1000000, maxCycles = 0;
     std::string cfgPath, metric = "l2";
-    FreshBANGMode mode = FreshBANGMode::kLegacy;
+    GrandCagraMode mode = GrandCagraMode::kLegacy;
 
     for (int i = 5; i < argc; ++i) {
         std::string a = argv[i];
@@ -67,8 +67,8 @@ int run(int argc, char** argv) {
         else if (a == "--max-cycles") maxCycles= std::stoul(val("--max-cycles"));
         else if (a == "--metric")     metric   = val("--metric");
         else if (a == "--cfg")        cfgPath  = val("--cfg");
-        else if (a == "--build")      mode     = FreshBANGMode::kBuild;
-        else if (a == "--load")       mode     = FreshBANGMode::kLoad;
+        else if (a == "--build")      mode     = GrandCagraMode::kBuild;
+        else if (a == "--load")       mode     = GrandCagraMode::kLoad;
         else if (a == "--dtype")      val("--dtype");  // consumed by main(), ignore here
     }
     bool cosine = (metric == "cosine");
@@ -76,31 +76,31 @@ int run(int argc, char** argv) {
     if (metric != "l2" && metric != "cosine" && metric != "ip") {
         std::cerr << "unknown metric " << metric << " (use l2|cosine|ip)\n"; return 1;
     }
-    if (ip) std::cout << "[fb_v11] metric=ip: native InnerProduct kernel on RAW base/query (no augmentation, no normalization)\n";
-    std::cout << "[fb_v11] mode=" << (mode == FreshBANGMode::kBuild ? "build" :
-                                       mode == FreshBANGMode::kLoad  ? "load"  : "legacy") << "\n";
+    if (ip) std::cout << "[gc_v11] metric=ip: native InnerProduct kernel on RAW base/query (no augmentation, no normalization)\n";
+    std::cout << "[gc_v11] mode=" << (mode == GrandCagraMode::kBuild ? "build" :
+                                       mode == GrandCagraMode::kLoad  ? "load"  : "legacy") << "\n";
 
-    // FreshBANG's CreateAlgo reads "freshbang.conf" from CWD; the cfg path's dir
-    // is where the conf lives. Match the v10 driver: chdir there.
+    // GrAND-CAGRA's CreateAlgo reads "grand_cagra.cfg" from CWD; the cfg path's dir
+    // is where the cfg lives. Match the v10 driver: chdir there.
     if (!cfgPath.empty()) {
         size_t p = cfgPath.find_last_of('/');
         std::string dir = (p == std::string::npos) ? "." : cfgPath.substr(0, p);
         if (chdir(dir.c_str()) != 0) { std::cerr << "chdir(" << dir << ") failed\n"; return 1; }
-        std::cout << "[fb_v11] cfg=" << cfgPath << " (chdir " << dir << ")\n";
+        std::cout << "[gc_v11] cfg=" << cfgPath << " (chdir " << dir << ")\n";
     }
 
     // ---- load vectors (only the rows we need from base) ----
-    std::cout << "[fb_v11] loading base " << basePath << " (<= " << slotRows << " rows)\n";
+    std::cout << "[gc_v11] loading base " << basePath << " (<= " << slotRows << " rows)\n";
     v11::VecStoreT<DT> base = v11::loadVectors<DT>(basePath, slotRows);
-    std::cout << "[fb_v11] base n=" << base.n << " dim=" << base.dim << "\n";
-    std::cout << "[fb_v11] loading query " << qPath << "\n";
+    std::cout << "[gc_v11] base n=" << base.n << " dim=" << base.dim << "\n";
+    std::cout << "[gc_v11] loading query " << qPath << "\n";
     v11::VecStoreT<DT> query = v11::loadVectors<DT>(qPath, 0);
-    std::cout << "[fb_v11] query n=" << query.n << " dim=" << query.dim << "\n";
+    std::cout << "[gc_v11] query n=" << query.n << " dim=" << query.dim << "\n";
     if (base.dim != query.dim) { std::cerr << "dim mismatch base/query\n"; return 2; }
     uint32_t dim = (uint32_t)base.dim;
     uint32_t useRows = (uint32_t)std::min((size_t)baseRows, base.n);
 
-    // Optional L2-normalize for cosine (FreshBANG only offers euclidean / IP;
+    // Optional L2-normalize for cosine (GrAND-CAGRA only offers euclidean / IP;
     // cosine top-k == IP top-k on normalized vectors).
     auto normalizeInPlace = [&](v11::VecStoreT<DT>& vs) {
         static_assert(!std::is_integral<DT>::value || true, "");
@@ -113,37 +113,37 @@ int run(int argc, char** argv) {
     };
     if (cosine) { normalizeInPlace(base); normalizeInPlace(query); }
 
-    // ---- FreshBANG init sequence ----
-    FreshBANG<DT> fb;
+    // ---- GrAND-CAGRA init sequence ----
+    GrandCagra<DT> gc;
     BuildParams bp;
     bp.dataset_rows = slotRows;
     bp.dataset_dim  = dim;
-    bp.distance_measure = (cosine || ip) ? FreshBANG<DT>::kDistanceMeasure_InnerProduct
-                                         : FreshBANG<DT>::kDistanceMeasure_Euclidean;
-    if (!fb.SetDatasetParams(bp)) { std::cerr << "SetDatasetParams failed\n"; return 1; }
-    if (!fb.CreateAlgo(confPath, mode)) { std::cerr << "CreateAlgo failed\n"; return 1; }
+    bp.distance_measure = (cosine || ip) ? GrandCagra<DT>::kDistanceMeasure_InnerProduct
+                                         : GrandCagra<DT>::kDistanceMeasure_Euclidean;
+    if (!gc.SetDatasetParams(bp)) { std::cerr << "SetDatasetParams failed\n"; return 1; }
+    if (!gc.CreateAlgo(confPath, mode)) { std::cerr << "CreateAlgo failed\n"; return 1; }
 
     double buildMs = 0.0;
-    if (mode != FreshBANGMode::kLoad) {
-        std::cout << "[fb_v11] BuildIndex(" << useRows << ")\n";
+    if (mode != GrandCagraMode::kLoad) {
+        std::cout << "[gc_v11] BuildIndex(" << useRows << ")\n";
         auto bt0 = clk::now();
-        if (!fb.BuildIndex(base.data.data(), useRows)) { std::cerr << "BuildIndex failed\n"; return 1; }
+        if (!gc.BuildIndex(base.data.data(), useRows)) { std::cerr << "BuildIndex failed\n"; return 1; }
         auto bt1 = clk::now();
         buildMs = ms(bt0, bt1);
-        std::cout << "[fb_v11] build " << buildMs << " ms\n";
-        fb.SaveIndex();
+        std::cout << "[gc_v11] build " << buildMs << " ms\n";
+        gc.SaveIndex();
     } else {
-        std::cout << "[fb_v11] --load mode: skipping BuildIndex, index loaded from disk by CreateAlgo\n";
+        std::cout << "[gc_v11] --load mode: skipping BuildIndex, index loaded from disk by CreateAlgo\n";
     }
 
-    if (mode == FreshBANGMode::kBuild) {
-        std::cout << "[fb_v11] --build mode: index saved, skipping dynamic workload\n";
+    if (mode == GrandCagraMode::kBuild) {
+        std::cout << "[gc_v11] --build mode: index saved, skipping dynamic workload\n";
         return 0;
     }
 
     SearchParams sp; sp.recall_at_k = k;
-    fb.SetSearchParams(sp);
-    fb.SetInsertParams();
+    gc.SetSearchParams(sp);
+    gc.SetInsertParams();
 
     // ---- Warm-up: 3 BatchedSearch on the first query batch, UNTIMED (excluded
     // from final search QPS). Primes the CUDA context, lazy allocations, and
@@ -158,8 +158,8 @@ int run(int argc, char** argv) {
             std::vector<uint32_t> wnb((size_t)wn * k);
             std::vector<float>    wd((size_t)wn * k);
             for (int w = 0; w < 3; ++w)
-                fb.BatchedSearch(wq.data(), wn, wo.data(), wnb.data(), wd.data());
-            std::cout << "[fb_v11] warm-up: 3x BatchedSearch(" << wn << ") done (untimed)\n";
+                gc.BatchedSearch(wq.data(), wn, wo.data(), wnb.data(), wd.data());
+            std::cout << "[gc_v11] warm-up: 3x BatchedSearch(" << wn << ") done (untimed)\n";
         }
     }
 
@@ -189,7 +189,7 @@ int run(int argc, char** argv) {
                 id64[i] = id;
             }
             auto t0 = clk::now();
-            fb.BatchedInsert(insVec.data(), n, id64.data());
+            gc.BatchedInsert(insVec.data(), n, id64.data());
             double bms = ms(t0, clk::now());
             insMs += bms; nIns += n; insB++;
             std::cout << "[PSTEP] insert batch=" << insB << " n=" << n
@@ -200,7 +200,7 @@ int run(int argc, char** argv) {
             uint32_t n = (uint32_t)ids.size();
             std::vector<uint64_t> id64(ids.begin(), ids.end());
             auto t0 = clk::now();
-            fb.BatchedDelete(id64.data(), n);
+            gc.BatchedDelete(id64.data(), n);
             double bms = ms(t0, clk::now());
             delMs += bms; nDel += n; delB++;
             std::cout << "[PSTEP] delete batch=" << delB << " n=" << n
@@ -216,7 +216,7 @@ int run(int argc, char** argv) {
             outNbr.assign((size_t)n * k, 0);
             outDist.assign((size_t)n * k, 0.f);
             auto t0 = clk::now();
-            fb.BatchedSearch(qVec.data(), n, outIds.data(), outNbr.data(), outDist.data());
+            gc.BatchedSearch(qVec.data(), n, outIds.data(), outNbr.data(), outDist.data());
             double bms = ms(t0, clk::now());
             qMs += bms; nQ += n; qB++;
             double bRec = 0; uint64_t bN = 0;
@@ -236,12 +236,12 @@ int run(int argc, char** argv) {
             if (maxCycles && delB >= maxCycles) throw StopStream{};
         });
     } catch (const StopStream&) {
-        std::cout << "[fb_v11] reached --max-cycles=" << maxCycles << ", stopping early\n";
+        std::cout << "[gc_v11] reached --max-cycles=" << maxCycles << ", stopping early\n";
     }
 
     double wallMs = ms(wall0, clk::now());
 
-    std::cout << "\n=== FreshBANG v11 Statistics ===\n";
+    std::cout << "\n=== GrAND-CAGRA v11 Statistics ===\n";
     std::cout << "Total ops:      " << (nIns + nDel + nQ) << " (ins " << nIns
               << " + del " << nDel << " + q " << nQ << ")\n";
     std::cout << "Inserts:        " << nIns << " (in " << insB << " batches)\n";

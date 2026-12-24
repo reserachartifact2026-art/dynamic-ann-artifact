@@ -13,7 +13,7 @@ def workload_point_ids(sc, prefer=None):
     `prefer` (e.g. '-1m/' or '-10m/') disambiguates when 1m/10m dirs share a
     filename (msmarco-1m/ and msmarco-10m/ both hold msmarco-10m_*.jsonl)."""
     data_root = os.environ["DATA_ROOT"]
-    cands = glob.glob(os.path.join(data_root, "freshbang", "workloads", "*", f"{sc}.jsonl"))
+    cands = glob.glob(os.path.join(data_root, "grand_cagra", "workloads", "*", f"{sc}.jsonl"))
     if prefer: cands = sorted(cands, key=lambda p: (prefer not in p, p))
     if not cands: return None
     pids=[]; buf=[]; d=0; ins=False; esc=False

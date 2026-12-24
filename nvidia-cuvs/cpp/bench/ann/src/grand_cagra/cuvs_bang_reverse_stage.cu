@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "cuvs_bang_reverse_stage.cuh"
-#include "freshbang_verbose.hpp"
+#include "grand_cagra_verbose.hpp"
 
 #include <cuda_fp16.h>
 #include <raft/util/cudart_utils.hpp>
@@ -1171,7 +1171,7 @@ void reverse_stage_insert(uint32_t* graph,
     }
     reverse_degree = static_cast<int64_t>(parsed);
   }
-  if (freshbang_verbose_logging_enabled()) {
+  if (grand_cagra_verbose_logging_enabled()) {
     std::printf("[bang][insert_reverse_ablation] reverse_degree=%lld graph_degree=%lld\n",
                 static_cast<long long>(reverse_degree), static_cast<long long>(graph_cols));
   }
@@ -1227,7 +1227,7 @@ void reverse_stage_delete(uint32_t* graph,
     throw std::runtime_error("ReverseStage delete requires graph, IDs, dimensions, and base CSR buffers");
   }
   auto repair = reverse_stage_delete_repair();
-  if (freshbang_verbose_logging_enabled()) {
+  if (grand_cagra_verbose_logging_enabled()) {
     if (repair == ReverseStageDeleteRepair::kMaxOverlap) {
       std::printf("[bang][reverse_stage][delete_max_overlap_repair] ids=%zu\n", num_ids);
     } else if (repair == ReverseStageDeleteRepair::kMinOverlap) {

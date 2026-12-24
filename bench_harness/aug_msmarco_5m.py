@@ -3,7 +3,7 @@ import os
 import struct, numpy as np
 DATA_ROOT = os.environ["DATA_ROOT"]
 PROJECT_ROOT = os.environ["PROJECT_ROOT"]
-BASE = os.path.join(DATA_ROOT, "freshbang", "data", "msmarco_10m", "base.fbin")
+BASE = os.path.join(DATA_ROOT, "grand_cagra", "data", "msmarco_10m", "base.fbin")
 OUT = os.path.join(PROJECT_ROOT, "bench_harness", "prefix", "msmarco_5m_aug769.fbin")
 N = 5000000
 with open(BASE, "rb") as f:

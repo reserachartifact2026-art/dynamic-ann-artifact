@@ -8,7 +8,7 @@
 namespace fda2 {
 
 // Workspace for the CAGRA delete path, a port of launch_cuvs_bang_delete_kernel
-// (freshbang/cuvs_bang_kernel.cu).  As in the reference, the reverse graph is a
+// (grand_cagra/cuvs_bang_kernel.cu).  As in the reference, the reverse graph is a
 // [capacity x R] slot buffer (reverse_graph_col_scale = 1.0) allocated once and
 // rebuilt from the forward graph before every delete batch.
 struct CagraDeleteBuffers {

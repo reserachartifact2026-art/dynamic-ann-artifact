@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 
-// Port of the CAGRA delete in freshbang/cuvs_bang_kernel.cu
+// Port of the CAGRA delete in grand_cagra/cuvs_bang_kernel.cu
 // (launch_cuvs_bang_delete_kernel -> launch_cuvs_bang_build_reverse_graph_kernel,
 //  cuvs_bang_delete_kernel1, cuvs_bang_delete_kernel2_reversegraph).
 // Kernels, launch shapes, per-batch steps and the replacement rule follow the

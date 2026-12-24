@@ -2,8 +2,8 @@
 import os
 import struct, numpy as np
 DATA_ROOT = os.environ["DATA_ROOT"]
-BASE = os.path.join(DATA_ROOT, "freshbang", "data", "text2image_10m", "base.fbin")
-OUT = os.path.join(DATA_ROOT, "freshbang_data", "t2i_5m_aug201.fbin")
+BASE = os.path.join(DATA_ROOT, "grand_cagra", "data", "text2image_10m", "base.fbin")
+OUT = os.path.join(DATA_ROOT, "grand_cagra_data", "t2i_5m_aug201.fbin")
 N = 5000000
 with open(BASE, "rb") as f:
     n, d = struct.unpack("<ii", f.read(8))

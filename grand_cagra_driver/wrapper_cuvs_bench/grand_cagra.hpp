@@ -22,14 +22,14 @@ typedef struct _InsertParams
     bool persist_graph = false;
 } InsertParams;
 
-enum class FreshBANGMode {
+enum class GrandCagraMode {
     kLegacy = 0,
     kBuild,
     kLoad
 };
 
 template<typename T>
-class FreshBANG
+class GrandCagra
 {
 private:
     void* m_pImpl;
@@ -41,13 +41,13 @@ public:
     static constexpr const char* kDistanceMeasure_Euclidean = "euclidean";
     static constexpr const char* kDistanceMeasure_InnerProduct = "inner_product";
 
-    FreshBANG();
+    GrandCagra();
     
     // <--- (1) Initialization Sequence of Operations ---> 
     // called only ONCE in the beginning, not before every build/createAlgo
     bool SetDatasetParams(BuildParams params);
 
-    bool CreateAlgo(const std::string& conf_path, FreshBANGMode mode = FreshBANGMode::kLegacy);
+    bool CreateAlgo(const std::string& conf_path, GrandCagraMode mode = GrandCagraMode::kLegacy);
 
     bool BuildIndex(const T* base_vectors, uint32_t num_base_vectors);
 
@@ -83,11 +83,11 @@ public:
     void SaveIndex();
     void Cleanup();
     
-    virtual ~FreshBANG();
+    virtual ~GrandCagra();
 };
 
 // --- explicit instantiation ---
-template class FreshBANG<float>;
+template class GrandCagra<float>;
 // More data types can be instantiated as needed
-template class FreshBANG<uint8_t>;
-//template class FreshBANG<int8_t>;
+template class GrandCagra<uint8_t>;
+//template class GrandCagra<int8_t>;

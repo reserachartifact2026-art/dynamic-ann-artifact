@@ -7,8 +7,8 @@
 #include "../../../../src/neighbors/detail/cagra/utils.hpp"
 #include "../common/ann_types.hpp"
 #include "../common/cuda_huge_page_resource.hpp"
-#include "../freshbang/cuvs_bang_reverse_stage.cuh"
-#include "../freshbang/freshbang_verbose.hpp"
+#include "../grand_cagra/cuvs_bang_reverse_stage.cuh"
+#include "../grand_cagra/grand_cagra_verbose.hpp"
 #include "cuvs_ann_bench_utils.h"
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
@@ -1634,7 +1634,7 @@ void cuvs_cagra<T, IdxT>::insert_old(const T* vectors, size_t num_vectors, const
     throw std::runtime_error("Dataset view is not initialized; call set_search_dataset() first.");
   }
 
-  const bool verbose = detail::freshbang_verbose_logging_enabled();
+  const bool verbose = detail::grand_cagra_verbose_logging_enabled();
   if (verbose) {
     std::cout << "[insert] begin: num_vectors=" << num_vectors
             << " dim=" << dim_
@@ -1788,7 +1788,7 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
     throw std::runtime_error("Dataset view is not initialized; call set_search_dataset() first.");
   }
 
-  const bool verbose = detail::freshbang_verbose_logging_enabled();
+  const bool verbose = detail::grand_cagra_verbose_logging_enabled();
   if (verbose) {
     std::cout << "[insert] begin: num_vectors=" << num_vectors
               << " dim=" << dim_
@@ -2112,7 +2112,7 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
   auto* cached_graph_ptr = graph_ ? reinterpret_cast<const void*>(graph_->data_handle()) : nullptr;
   auto cached_graph_rows = graph_ ? graph_->extent(0) : int64_t{0};
   auto cached_graph_cols = graph_ ? graph_->extent(1) : int64_t{0};
-  if (detail::freshbang_verbose_logging_enabled()) {
+  if (detail::grand_cagra_verbose_logging_enabled()) {
     std::printf(
       "[delete_vectors] num_ids=%zu idx_graph_ptr=%p idx_rows=%lld idx_cols=%lld cached_graph_ptr=%p "
       "cached_rows=%lld cached_cols=%lld\n",
@@ -2182,7 +2182,7 @@ void cuvs_cagra<T, IdxT>::delete_vectors(const uint64_t* ids, size_t num_ids)
   // log the graph dimensions after deletion for debugging
   raft::resource::sync_stream(handle_);
   auto post_delete_graph_view = index_->graph();
-  if (detail::freshbang_verbose_logging_enabled()) {
+  if (detail::grand_cagra_verbose_logging_enabled()) {
     std::cout << "[delete_vectors] [approach2][post-delete graph dimensions: rows="
               << post_delete_graph_view.extent(0)
               << " cols=" << post_delete_graph_view.extent(1) << std::endl;
@@ -2550,7 +2550,7 @@ void cuvs_cagra<T, IdxT>::search_ex(
   #endif
   auto end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double, std::milli> duration_ms = end - start;
-  if (detail::freshbang_verbose_logging_enabled()) {
+  if (detail::grand_cagra_verbose_logging_enabled()) {
     std::cout << "[search_ex] search_ex took " << duration_ms.count() << " ms for "
               << batch_size << " queries." << std::endl;
   }

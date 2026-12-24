@@ -1,8 +1,8 @@
 
 #include "../common/blob.hpp"
 #include "../common/conf.hpp"
-#include "freshbang.hpp"
-#include "freshbang_helpers.hpp"
+#include "grand_cagra.hpp"
+#include "grand_cagra_helpers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -22,24 +22,24 @@ namespace {
 enum class dataset_dtype { kFloat32, kInt32, kUInt8, kInt8, kUnknown };
 enum class pipeline_op_type { kInsert, kDelete };
 
-auto mode_to_string(FreshBANGMode mode) -> const char*
+auto mode_to_string(GrandCagraMode mode) -> const char*
 {
   switch (mode) {
-    case FreshBANGMode::kLegacy: return "legacy";
-    case FreshBANGMode::kBuild: return "build";
-    case FreshBANGMode::kLoad: return "load";
+    case GrandCagraMode::kLegacy: return "legacy";
+    case GrandCagraMode::kBuild: return "build";
+    case GrandCagraMode::kLoad: return "load";
   }
   return "unknown";
 }
 
-auto parse_mode_flag(const std::string& flag, FreshBANGMode& mode) -> bool
+auto parse_mode_flag(const std::string& flag, GrandCagraMode& mode) -> bool
 {
   if (flag == "--build") {
-    mode = FreshBANGMode::kBuild;
+    mode = GrandCagraMode::kBuild;
     return true;
   }
   if (flag == "--load") {
-    mode = FreshBANGMode::kLoad;
+    mode = GrandCagraMode::kLoad;
     return true;
   }
   return false;
@@ -84,14 +84,14 @@ auto parse_id_range(const std::string& value, uint64_t& first_id, uint64_t& last
   return first_id <= last_id;
 }
 
-auto read_freshbang_config(const std::string& config_file = "freshbang.cfg")
+auto read_grand_cagra_config(const std::string& config_file = "grand_cagra.cfg")
   -> std::pair<bool, DriverConfig>
 {
   std::ifstream conf_stream(config_file);
   DriverConfig config{};
 
   if (!conf_stream) {
-    std::cerr << "[freshbang_driver] Warning: " << config_file << " not found, using current "
+    std::cerr << "[grand_cagra_driver] Warning: " << config_file << " not found, using current "
                  "directory as defaults"
               << std::endl;
     config.data_prefix  = ".";
@@ -128,7 +128,7 @@ auto read_freshbang_config(const std::string& config_file = "freshbang.cfg")
       uint64_t first_id = 0;
       uint64_t last_id  = 0;
       if (!parse_id_range(value, first_id, last_id)) {
-        std::cerr << "[freshbang_driver] Error: invalid range for '" << key << "' at line "
+        std::cerr << "[grand_cagra_driver] Error: invalid range for '" << key << "' at line "
                   << line_number << ". Expected format: " << key << "=start,end" << std::endl;
         return {false, config};
       }
@@ -137,13 +137,13 @@ auto read_freshbang_config(const std::string& config_file = "freshbang.cfg")
                                    first_id,
                                    last_id});
     } else {
-      std::cerr << "[freshbang_driver] Warning: ignoring unknown key '" << key
+      std::cerr << "[grand_cagra_driver] Warning: ignoring unknown key '" << key
                 << "' at line " << line_number << std::endl;
     }
   }
 
   if (config.data_prefix.empty() || config.index_prefix.empty()) {
-    std::cerr << "[freshbang_driver] Error: " << config_file
+    std::cerr << "[grand_cagra_driver] Error: " << config_file
               << " must contain 'data_prefix' and 'index_prefix'" << std::endl;
     return {false, config};
   }
@@ -214,7 +214,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
                   const std::string& index_prefix,
                   std::optional<uint32_t> recall_at_k,
                   const std::vector<pipeline_op>& pipeline_ops,
-                  FreshBANGMode mode) -> int
+                  GrandCagraMode mode) -> int
 {
   cuvs::bench::blob<T> base_blob(
     dataset_conf.base_file, dataset_conf.subset_first_row, dataset_conf.subset_size);
@@ -225,40 +225,40 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   build_params.dataset_dim      = base_blob.n_cols();
   build_params.distance_measure = dataset_conf.distance;
 
-  FreshBANG<T> freshbang;
+  GrandCagra<T> grand_cagra;
 
-  std::cout << "[freshbang_driver] SetDatasetParams(rows=" << build_params.dataset_rows
+  std::cout << "[grand_cagra_driver] SetDatasetParams(rows=" << build_params.dataset_rows
             << ", dim=" << build_params.dataset_dim
             << ", distance=" << build_params.distance_measure << ")" << std::endl;
-  if (!freshbang.SetDatasetParams(build_params)) {
-    std::cerr << "[freshbang_driver] SetDatasetParams failed" << std::endl;
+  if (!grand_cagra.SetDatasetParams(build_params)) {
+    std::cerr << "[grand_cagra_driver] SetDatasetParams failed" << std::endl;
     return 1;
   }
 
-  std::cout << "[freshbang_driver] CreateAlgo(conf_path=" << conf_path
+  std::cout << "[grand_cagra_driver] CreateAlgo(conf_path=" << conf_path
             << ", mode=" << mode_to_string(mode) << ")" << std::endl;
-  if (!freshbang.CreateAlgo(conf_path, mode)) {
-    std::cerr << "[freshbang_driver] CreateAlgo failed" << std::endl;
+  if (!grand_cagra.CreateAlgo(conf_path, mode)) {
+    std::cerr << "[grand_cagra_driver] CreateAlgo failed" << std::endl;
     return 1;
   }
 
-  std::cout << "[freshbang_driver] BuildIndex(rows= " << base_blob.n_rows()
+  std::cout << "[grand_cagra_driver] BuildIndex(rows= " << base_blob.n_rows()
             << ", cols=" << base_blob.n_cols() << ")" << std::endl;
-  if (!freshbang.BuildIndex(base_blob.data(), base_blob.n_rows())) {
-    std::cerr << "[freshbang_driver] BuildIndex failed" << std::endl;
+  if (!grand_cagra.BuildIndex(base_blob.data(), base_blob.n_rows())) {
+    std::cerr << "[grand_cagra_driver] BuildIndex failed" << std::endl;
     return 1;
   }
   // Save the index after build.
-  freshbang.SaveIndex();
-  std::cout << "[freshbang_driver] Build pipeline completed successfully" << std::endl;
+  grand_cagra.SaveIndex();
+  std::cout << "[grand_cagra_driver] Build pipeline completed successfully" << std::endl;
 
-  if (mode == FreshBANGMode::kBuild) {
-    std::cout << "[freshbang_driver] Build mode: skipping search/insert/delete phases" << std::endl;
+  if (mode == GrandCagraMode::kBuild) {
+    std::cout << "[grand_cagra_driver] Build mode: skipping search/insert/delete phases" << std::endl;
     return 0;
   }
 
   if (!recall_at_k.has_value()) {
-    std::cerr << "[freshbang_driver] recall_at_k is required outside build mode" << std::endl;
+    std::cerr << "[grand_cagra_driver] recall_at_k is required outside build mode" << std::endl;
     return 1;
   }
 
@@ -267,7 +267,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   auto& conf = cuvs::bench::configuration::initialize(conf_stream, data_prefix, index_prefix);
   auto dataset = cuvs::bench::make_dataset<T>(conf.get_dataset_conf(), true);
 
-  // search query had to be on device memory for freshbang since it doesn't support host memory input 
+  // search query had to be on device memory for grand_cagra since it doesn't support host memory input 
   //Not the case anymore.
   const T* query_set = dataset->query_set(cuvs::bench::MemoryType::kDevice);
   const uint32_t batch_size =
@@ -285,7 +285,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   {
     std::ofstream clear_stream(results_file, std::ios::trunc);
     if (!clear_stream) {
-      std::cerr << "[freshbang_driver] Failed to create results file: " << results_file
+      std::cerr << "[grand_cagra_driver] Failed to create results file: " << results_file
                 << std::endl;
       return 1;
     }
@@ -297,7 +297,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
     if (count == 0) { return true; }
 
     if (build_params.dataset_rows == 0) {
-      std::cerr << "[freshbang_driver] " << phase_label
+      std::cerr << "[grand_cagra_driver] " << phase_label
                 << " aborted: dataset_rows is 0, so no valid IDs are available." << std::endl;
       return false;
     }
@@ -305,7 +305,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
     auto max_valid_id = static_cast<uint64_t>(build_params.dataset_rows) - 1;
     auto last_id      = first_id + count - 1;
     if (first_id > max_valid_id || last_id > max_valid_id) {
-      std::cerr << "[freshbang_driver] " << phase_label << " aborted: requested IDs ["
+      std::cerr << "[grand_cagra_driver] " << phase_label << " aborted: requested IDs ["
                 << first_id << ", " << last_id << "] exceed valid range [0, "
                 << max_valid_id << "] derived from dataset_rows="
                 << build_params.dataset_rows << std::endl;
@@ -337,27 +337,27 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   if (has_insert_op) {
     std::ifstream conf_json_stream(conf_path);
     if (!conf_json_stream) {
-      std::cerr << "[freshbang_driver] Cannot open configuration file for insert phase: "
+      std::cerr << "[grand_cagra_driver] Cannot open configuration file for insert phase: "
                 << conf_path << std::endl;
       return 1;
     }
     auto conf_json = nlohmann::json::parse(conf_json_stream);
     if (!conf_json.contains("dataset") || !conf_json.at("dataset").is_object()) {
-      std::cerr << "[freshbang_driver] Missing dataset section in config for insert phase"
+      std::cerr << "[grand_cagra_driver] Missing dataset section in config for insert phase"
                 << std::endl;
       return 1;
     }
     const auto& dataset_json = conf_json.at("dataset");
     if (!dataset_json.contains("insert_file") || !dataset_json.at("insert_file").is_string() ||
         dataset_json.at("insert_file").get<std::string>().empty()) {
-      std::cerr << "[freshbang_driver] dataset.insert_file is required in config for insert phase"
+      std::cerr << "[grand_cagra_driver] dataset.insert_file is required in config for insert phase"
                 << std::endl;
       return 1;
     }
 
     std::string insert_rel          = dataset_json.at("insert_file").get<std::string>();
     std::string insert_vectors_file = cuvs::bench::combine_path(data_prefix, insert_rel);
-    std::cout << "[freshbang_driver] Loading insert vectors from: " << insert_vectors_file
+    std::cout << "[grand_cagra_driver] Loading insert vectors from: " << insert_vectors_file
               << std::endl;
 
     insert_blob.emplace(insert_vectors_file);
@@ -366,15 +366,15 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   }
 
   auto run_search_phase = [&](const char* phase_label) -> double {
-    std::cout << "[freshbang_driver] " << phase_label << " (batch_size=" << batch_size
+    std::cout << "[grand_cagra_driver] " << phase_label << " (batch_size=" << batch_size
               << ", k=" << search_params.recall_at_k << ")" << std::endl;
     auto t0 = std::chrono::steady_clock::now();
-    freshbang.BatchedSearch(query_set, batch_size, ids.data(), neighbors.data(), distances.data());
+    grand_cagra.BatchedSearch(query_set, batch_size, ids.data(), neighbors.data(), distances.data());
 
     auto t1      = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration<double>(t1 - t0).count();
     auto qps     = elapsed > 0.0 ? static_cast<double>(batch_size) / elapsed : 0.0;
-    std::cout << "[freshbang_driver] " << phase_label << " elapsed_sec=" << elapsed
+    std::cout << "[grand_cagra_driver] " << phase_label << " elapsed_sec=" << elapsed
               << " qps=" << qps << std::endl;
     return elapsed;
   };
@@ -382,7 +382,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   auto dump_ids_to_file = [&](uint32_t query_count) -> bool {
     std::ofstream results_stream(results_file, std::ios::app);
     if (!results_stream) {
-      std::cerr << "[freshbang_driver] Failed to open results file for append: "
+      std::cerr << "[grand_cagra_driver] Failed to open results file for append: "
                 << results_file << std::endl;
       return false;
     }
@@ -400,15 +400,15 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   };
 
   auto run_insert_phase = [&](uint64_t first_id, uint64_t last_id) -> bool {
-    std::cout << "[freshbang_driver] SetInsertParams()" << std::endl;
-    if (!freshbang.SetInsertParams()) {
-      std::cerr << "[freshbang_driver] SetInsertParams failed" << std::endl;
+    std::cout << "[grand_cagra_driver] SetInsertParams()" << std::endl;
+    if (!grand_cagra.SetInsertParams()) {
+      std::cerr << "[grand_cagra_driver] SetInsertParams failed" << std::endl;
       return false;
     }
 
     auto insert_batch_size_u64 = last_id - first_id + 1;
     if (insert_batch_size_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-      std::cerr << "[freshbang_driver] BatchedInsert aborted: batch size "
+      std::cerr << "[grand_cagra_driver] BatchedInsert aborted: batch size "
                 << insert_batch_size_u64 << " exceeds uint32_t limit" << std::endl;
       return false;
     }
@@ -419,7 +419,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
     }
 
     if (insert_vectors_offset + insert_batch_size_u64 > insert_vectors_total) {
-      std::cerr << "[freshbang_driver] BatchedInsert aborted: operation requires "
+      std::cerr << "[grand_cagra_driver] BatchedInsert aborted: operation requires "
                 << insert_batch_size_u64 << " vectors but only "
                 << (insert_vectors_total - insert_vectors_offset)
                 << " unused vectors remain in dataset.insert_file" << std::endl;
@@ -429,11 +429,11 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
     const T* insert_vectors =
       insert_vectors_all + (insert_vectors_offset * static_cast<uint64_t>(build_params.dataset_dim));
     if (insert_batch_size == 0) {
-      std::cout << "[freshbang_driver] insert_file is empty; skipping BatchedInsert" << std::endl;
+      std::cout << "[grand_cagra_driver] insert_file is empty; skipping BatchedInsert" << std::endl;
       return true;
     }
 
-    // Use IDs exactly as configured in freshbang.cfg.
+    // Use IDs exactly as configured in grand_cagra.cfg.
     std::vector<uint64_t> insert_ids;
     insert_ids.resize(insert_batch_size);
     for (uint32_t i = 0; i < insert_batch_size; ++i) {
@@ -441,18 +441,18 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
     }
 
     const uint64_t* insert_ids_ptr = insert_ids.data();
-    std::cout << "[freshbang_driver] Insert IDs range: [" << first_id << ", " << last_id
+    std::cout << "[grand_cagra_driver] Insert IDs range: [" << first_id << ", " << last_id
               << "]" << std::endl;
 
-    std::cout << "[freshbang_driver] BatchedInsert(batch_size=" << insert_batch_size << ")"
+    std::cout << "[grand_cagra_driver] BatchedInsert(batch_size=" << insert_batch_size << ")"
               << std::endl;
 
     auto t0 = std::chrono::steady_clock::now();
-    freshbang.BatchedInsert(insert_vectors, insert_batch_size, insert_ids_ptr);
+    grand_cagra.BatchedInsert(insert_vectors, insert_batch_size, insert_ids_ptr);
     auto t1      = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration<double>(t1 - t0).count();
     auto qps     = elapsed > 0.0 ? static_cast<double>(insert_batch_size) / elapsed : 0.0;
-    std::cout << "[freshbang_driver] BatchedInsert elapsed_sec=" << elapsed
+    std::cout << "[grand_cagra_driver] BatchedInsert elapsed_sec=" << elapsed
               << " qps=" << qps << std::endl;
 
     insert_vectors_offset += insert_batch_size_u64;
@@ -462,7 +462,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   auto run_delete_phase = [&](uint64_t first_id, uint64_t last_id) -> bool {
     auto delete_batch_size_u64 = last_id - first_id + 1;
     if (delete_batch_size_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-      std::cerr << "[freshbang_driver] BatchedDelete aborted: batch size "
+      std::cerr << "[grand_cagra_driver] BatchedDelete aborted: batch size "
                 << delete_batch_size_u64 << " exceeds uint32_t limit" << std::endl;
       return false;
     }
@@ -474,30 +474,30 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
 
     if (!validate_ids_within_bounds("BatchedDelete", ids_to_delete)) { return false; }
 
-    std::cout << "[freshbang_driver] BatchedDelete(batch_size=" << ids_to_delete.size()
+    std::cout << "[grand_cagra_driver] BatchedDelete(batch_size=" << ids_to_delete.size()
               << ") using inserted IDs [" << ids_to_delete.front() << ".."
               << ids_to_delete.back() << "]" << std::endl;
 
     auto t0 = std::chrono::steady_clock::now();
-    freshbang.BatchedDelete(ids_to_delete.data(), static_cast<uint32_t>(ids_to_delete.size()));
+    grand_cagra.BatchedDelete(ids_to_delete.data(), static_cast<uint32_t>(ids_to_delete.size()));
     auto t1      = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration<double>(t1 - t0).count();
     auto qps     = elapsed > 0.0 ? static_cast<double>(ids_to_delete.size()) / elapsed : 0.0;
-    std::cout << "[freshbang_driver] BatchedDelete elapsed_sec=" << elapsed
+    std::cout << "[grand_cagra_driver] BatchedDelete elapsed_sec=" << elapsed
               << " qps=" << qps << std::endl;
 
     return true;
   };
 
-  std::cout << "[freshbang_driver] SetSearchParams(recall_at_k=" << search_params.recall_at_k
+  std::cout << "[grand_cagra_driver] SetSearchParams(recall_at_k=" << search_params.recall_at_k
             << ")" << std::endl;
-  if (!freshbang.SetSearchParams(search_params)) {
-    std::cerr << "[freshbang_driver] SetSearchParams failed" << std::endl;
+  if (!grand_cagra.SetSearchParams(search_params)) {
+    std::cerr << "[grand_cagra_driver] SetSearchParams failed" << std::endl;
     return 1;
   }
 
   if (pipeline_ops.empty()) {
-    std::cout << "[freshbang_driver] No insert/delete operations in freshbang.cfg; stopping "
+    std::cout << "[grand_cagra_driver] No insert/delete operations in grand_cagra.cfg; stopping "
                  "after initial search"
               << std::endl;
   }
@@ -505,7 +505,7 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   for (size_t op_index = 0; op_index < pipeline_ops.size(); ++op_index) {
     const auto& op = pipeline_ops[op_index];
     const char* op_name = (op.type == pipeline_op_type::kInsert) ? "insert" : "delete";
-    std::cout << "[freshbang_driver] ===== Pipeline Op " << (op_index + 1) << "/"
+    std::cout << "[grand_cagra_driver] ===== Pipeline Op " << (op_index + 1) << "/"
               << pipeline_ops.size() << ": " << op_name << " [" << op.first_id << ", "
               << op.last_id << "] =====" << std::endl;
 
@@ -526,10 +526,10 @@ auto run_workload(const cuvs::bench::configuration::dataset_conf& dataset_conf,
   if (!dump_ids_to_file(batch_size)) {
     return 1;
   }
-  std::cout << "[freshbang_driver] Final search pipeline completed" << std::endl;
-  freshbang.SaveIndex();
+  std::cout << "[grand_cagra_driver] Final search pipeline completed" << std::endl;
+  grand_cagra.SaveIndex();
   // final cleanup
-  //freshbang.Cleanup();
+  //grand_cagra.Cleanup();
   return 0;
 }
 
@@ -551,54 +551,54 @@ int main(int argc, char** argv)
     std::cerr << "  --build         - Build-only mode; creates/overwrites index" << std::endl;
     std::cerr << "  --load          - Load-only mode; treats index as read-only" << std::endl;
     std::cerr << "\nConfiguration:" << std::endl;
-    std::cerr << "  Data and index prefixes are read from 'freshbang.cfg' in the current "
+    std::cerr << "  Data and index prefixes are read from 'grand_cagra.cfg' in the current "
                  "directory." << std::endl;
-    std::cerr << "  Required keys in freshbang.cfg:" << std::endl;
+    std::cerr << "  Required keys in grand_cagra.cfg:" << std::endl;
     std::cerr << "    data_prefix     - Prefix prepended to dataset paths in config" << std::endl;
     std::cerr << "    index_prefix    - Prefix prepended to index file paths in config" << std::endl;
     std::cerr << "  Optional repeated operation lines:" << std::endl;
     std::cerr << "    insert=start,end" << std::endl;
     std::cerr << "    delete=start,end" << std::endl;
     std::cerr << "  Lines starting with '#' are treated as comments and ignored." << std::endl;
-    std::cerr << "\nExample freshbang.cfg:" << std::endl;
+    std::cerr << "\nExample grand_cagra.cfg:" << std::endl;
     std::cerr << "  data_prefix=/path/to/datasets/" << std::endl;
     std::cerr << "  index_prefix=/path/to/indices/" << std::endl;
     std::cerr << "\nSupported Data Types (inferred from base_file extension):" << std::endl;
     std::cerr << "  .fbin           - float32 (✓ supported)" << std::endl;
-    std::cerr << "  .ibin           - int32 (requires FreshBANG<int32_t> instantiation)" << std::endl;
-    std::cerr << "  .u8bin          - uint8 (requires FreshBANG<uint8_t> instantiation)" << std::endl;
-    std::cerr << "  .i8bin          - int8 (requires FreshBANG<int8_t> instantiation)" << std::endl;
+    std::cerr << "  .ibin           - int32 (requires GrandCagra<int32_t> instantiation)" << std::endl;
+    std::cerr << "  .u8bin          - uint8 (requires GrandCagra<uint8_t> instantiation)" << std::endl;
+    std::cerr << "  .i8bin          - int8 (requires GrandCagra<int8_t> instantiation)" << std::endl;
     std::cerr << "\nNotes:" << std::endl;
     std::cerr << "  - Configuration is loaded from JSON; index_name='', index_pos=0" << std::endl;
     std::cerr << "  - Base vectors are loaded from dataset_conf.base_file" << std::endl;
     std::cerr << "  - Insert vectors are loaded from dataset.insert_file" << std::endl;
     std::cerr << "  - Output index written to dataset_conf.file with index_prefix" << std::endl;
-    std::cerr << "  - Operations execute in listed order from freshbang.cfg" << std::endl;
+    std::cerr << "  - Operations execute in listed order from grand_cagra.cfg" << std::endl;
     return 2;
   }
 
   const std::string conf_path = argv[1];
-  FreshBANGMode mode           = FreshBANGMode::kLegacy;
+  GrandCagraMode mode           = GrandCagraMode::kLegacy;
   std::optional<uint32_t> recall_at_k;
 
   if (argc == 3) {
     const std::string arg2 = argv[2];
     if (arg2 == "--build") {
-      mode = FreshBANGMode::kBuild;
+      mode = GrandCagraMode::kBuild;
     } else if (arg2 == "--load") {
-      std::cerr << "[freshbang_driver] --load requires recall_at_k. Use: " << argv[0]
+      std::cerr << "[grand_cagra_driver] --load requires recall_at_k. Use: " << argv[0]
                 << " <conf_path> <recall_at_k> --load" << std::endl;
       return 2;
     } else {
       try {
         auto parsed_recall = static_cast<uint32_t>(std::stoul(arg2));
         if (parsed_recall == 0) {
-          std::cerr << "[freshbang_driver] recall_at_k must be greater than zero." << std::endl;
+          std::cerr << "[grand_cagra_driver] recall_at_k must be greater than zero." << std::endl;
           return 2;
         }
         recall_at_k = parsed_recall;
       } catch (const std::exception&) {
-        std::cerr << "[freshbang_driver] Invalid argument: '" << arg2
+        std::cerr << "[grand_cagra_driver] Invalid argument: '" << arg2
                   << "'. Expected recall_at_k or --build." << std::endl;
         return 2;
       }
@@ -607,26 +607,26 @@ int main(int argc, char** argv)
     try {
       auto parsed_recall = static_cast<uint32_t>(std::stoul(argv[2]));
       if (parsed_recall == 0) {
-        std::cerr << "[freshbang_driver] recall_at_k must be greater than zero." << std::endl;
+        std::cerr << "[grand_cagra_driver] recall_at_k must be greater than zero." << std::endl;
         return 2;
       }
       recall_at_k = parsed_recall;
     } catch (const std::exception&) {
-      std::cerr << "[freshbang_driver] Invalid recall_at_k: '" << argv[2]
+      std::cerr << "[grand_cagra_driver] Invalid recall_at_k: '" << argv[2]
                 << "'. It must be a positive integer." << std::endl;
       return 2;
     }
 
     const std::string mode_flag = argv[3];
     if (!parse_mode_flag(mode_flag, mode)) {
-      std::cerr << "[freshbang_driver] Invalid mode flag: '" << mode_flag
+      std::cerr << "[grand_cagra_driver] Invalid mode flag: '" << mode_flag
                 << "'. Supported flags are --build and --load." << std::endl;
       return 2;
     }
   }
 
-  if (mode == FreshBANGMode::kLoad && !recall_at_k.has_value()) {
-    std::cerr << "[freshbang_driver] recall_at_k is required for load mode." << std::endl;
+  if (mode == GrandCagraMode::kLoad && !recall_at_k.has_value()) {
+    std::cerr << "[grand_cagra_driver] recall_at_k is required for load mode." << std::endl;
     return 2;
   }
 
@@ -636,17 +636,17 @@ int main(int argc, char** argv)
   setenv("RAPIDS_LOGGER_LOG_LEVEL", "debug", 1);
   setenv("SPDLOG_LEVEL", "debug", 1);
 
-  // Read data_prefix and index_prefix from freshbang.cfg
-  auto [config_ok, driver_config] = read_freshbang_config();
+  // Read data_prefix and index_prefix from grand_cagra.cfg
+  auto [config_ok, driver_config] = read_grand_cagra_config();
   if (!config_ok) {
-    std::cerr << "[freshbang_driver] Failed to read freshbang.cfg" << std::endl;
+    std::cerr << "[grand_cagra_driver] Failed to read grand_cagra.cfg" << std::endl;
     return 1;
   }
 
   const std::string data_prefix  = driver_config.data_prefix;
   const std::string index_prefix = driver_config.index_prefix;
 
-  std::cout << "[freshbang_driver] Config loaded:" << std::endl
+  std::cout << "[grand_cagra_driver] Config loaded:" << std::endl
             << "  conf_path=" << conf_path << std::endl
             << "  data_prefix=" << data_prefix << std::endl
             << "  index_prefix=" << index_prefix << std::endl
@@ -669,7 +669,7 @@ int main(int argc, char** argv)
 
     auto dtype = infer_dtype_from_base_file(dataset_conf.base_file);
     if (dtype == dataset_dtype::kUnknown) {
-      std::cerr << "[freshbang_driver] Could not infer data type from base_file: "
+      std::cerr << "[grand_cagra_driver] Could not infer data type from base_file: "
                 << dataset_conf.base_file << std::endl;
       return 1;
     }
@@ -698,18 +698,18 @@ int main(int argc, char** argv)
     }
 
     if (dtype == dataset_dtype::kInt32) {
-      std::cerr << "[freshbang_driver] base_file indicates int32 (.ibin), but FreshBANG<int32> "
+      std::cerr << "[grand_cagra_driver] base_file indicates int32 (.ibin), but GrandCagra<int32> "
                    "is not instantiated in the current library."
                 << std::endl;
       return 1;
     }
 
-    std::cerr << "[freshbang_driver] base_file indicates int8 (.i8bin), but FreshBANG<int8_t> "
+    std::cerr << "[grand_cagra_driver] base_file indicates int8 (.i8bin), but GrandCagra<int8_t> "
                  "is not instantiated in the current library."
               << std::endl;
     return 1;
   } catch (const std::exception& e) {
-    std::cerr << "[freshbang_driver] Fatal: " << e.what() << std::endl;
+    std::cerr << "[grand_cagra_driver] Fatal: " << e.what() << std::endl;
     return 1;
   }
 }

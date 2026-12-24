@@ -3,8 +3,8 @@ import os
 import numpy as np, struct, json, time, sys, diskannpy
 
 DATA_ROOT = os.environ["DATA_ROOT"]
-BASE = os.path.join(DATA_ROOT, "freshbang_data", "msmarco_1m_base.fbin")
-QUERY = os.path.join(DATA_ROOT, "freshbang", "data", "msmarco_10m", "query.fbin")
+BASE = os.path.join(DATA_ROOT, "grand_cagra_data", "msmarco_1m_base.fbin")
+QUERY = os.path.join(DATA_ROOT, "grand_cagra", "data", "msmarco_10m", "query.fbin")
 WL    = sys.argv[1]
 Ls    = int(sys.argv[2]) if len(sys.argv) > 2 else 100
 SEED  = 500000

@@ -28,8 +28,8 @@
         "graph_mem": "device",
         "dataset_mem": "device"
       },
-      "name": "freshbang_v10_sift1m",
-      "file": "freshbang_v10_sift1m",
+      "name": "grand_cagra_v10_sift1m",
+      "file": "grand_cagra_v10_sift1m",
       "search_params": [
         {
           "itopk": 128,

@@ -1,7 +1,7 @@
 # v11 workload drivers
 
 Shared tooling for the **v11 NeurIPS-style** streaming workloads under
-`${DATA_ROOT}/freshbang/workloads/<dataset>/`.
+`${DATA_ROOT}/grand_cagra/workloads/<dataset>/`.
 
 ## v11 format recap
 
@@ -19,7 +19,7 @@ not embedded.
 - search `point_id` indexes the **query** set; `groundtruth[i]` is the top-k id
   list for query i, computed against the active set at that step.
 
-Vectors live separately in `${DATA_ROOT}/freshbang/data/<dataset>/`
+Vectors live separately in `${DATA_ROOT}/grand_cagra/data/<dataset>/`
 (`.fbin` = `[u32 n][u32 dim][floats]`, `.fvecs` = per-row `[i32 dim][floats]`,
 glove is hdf5 — pre-convert to fbin).
 
@@ -29,14 +29,14 @@ glove is hdf5 — pre-convert to fbin).
 |---|---|
 | `v11_loader.hpp` | Header-only, dependency-free. Streaming multi-line JSON splitter + fbin/fvecs loader. Two entry points: `v11::stream` (per-item callbacks) and `v11::stream_batched` (whole-batch callbacks). |
 | `v11_selftest.cpp` | Validates parse counts, id ranges, and recomputes brute-force GT for the first query batch vs the embedded GT. |
-| `freshbang_v11_driver.cpp` | Drives FreshBANG on a v11 workload (loads base+query, batched insert/delete/search, recall vs embedded GT). |
-| `Makefile` | `make` builds both. FreshBANG driver uses the cuvs_bench conda g++ for GLIBCXX compatibility. |
+| `grand_cagra_v11_driver.cpp` | Drives GrAND-CAGRA on a v11 workload (loads base+query, batched insert/delete/search, recall vs embedded GT). |
+| `Makefile` | `make` builds both. GrAND-CAGRA driver uses the cuvs_bench conda g++ for GLIBCXX compatibility. |
 
 ## Build
 
 ```bash
-cd "$PROJECT_ROOT/freshbang/v11_drivers"
-make                      # builds v11_selftest (plain g++) + freshbang_v11_driver (env g++)
+cd "$PROJECT_ROOT/grand_cagra_driver/v11_drivers"
+make                      # builds v11_selftest (plain g++) + grand_cagra_v11_driver (env g++)
 ```
 
 ## Validate a workload's GT (no ANNS needed)
@@ -45,28 +45,30 @@ make                      # builds v11_selftest (plain g++) + freshbang_v11_driv
 ./v11_selftest <workload.jsonl> <base> <query> <dim> <l2|cosine> <base_offset> <k>
 # e.g. sift-1m:
 ./v11_selftest \
-  "$DATA_ROOT/freshbang/workloads/sift-1m/sift-1m_sliding_window.jsonl" \
-  "$DATA_ROOT/freshbang/data/sift_1m/base.fvecs" \
-  "$DATA_ROOT/freshbang/data/sift_1m/query.fvecs" \
+  "$DATA_ROOT/grand_cagra/workloads/sift-1m/sift-1m_sliding_window.jsonl" \
+  "$DATA_ROOT/grand_cagra/data/sift_1m/base.fvecs" \
+  "$DATA_ROOT/grand_cagra/data/sift_1m/query.fvecs" \
   128 l2 500000 100
 # -> brute-force top-100 vs embedded top-100: overlap 100/100 (exact)
 ```
 
-## Run FreshBANG on a v11 workload
+## Run GrAND-CAGRA on a v11 workload
 
 ```bash
-ENV=/mnt/ssd_volume/mumba1/envs/cuvs_bench_26_02
-LD_LIBRARY_PATH=/tmp/freshbang:$ENV/lib:$LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=0 \
-./freshbang_v11_driver \
-  "$DATA_ROOT/freshbang/data/sift_1m/base.fvecs" \
-  "$DATA_ROOT/freshbang/data/sift_1m/query.fvecs" \
-  "$DATA_ROOT/freshbang/workloads/sift-1m/sift-1m_sliding_window.jsonl" \
-  <freshbang_conf.json> --cfg <freshbang.cfg> \
+ENV=$CONDA_PREFIX   # the conda env used to build the cuVS benchmarks
+LD_LIBRARY_PATH=/tmp/grand_cagra:$ENV/lib:$LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=0 \
+./grand_cagra_v11_driver \
+  "$DATA_ROOT/grand_cagra/data/sift_1m/base.fvecs" \
+  "$DATA_ROOT/grand_cagra/data/sift_1m/query.fvecs" \
+  "$DATA_ROOT/grand_cagra/workloads/sift-1m/sift-1m_sliding_window.jsonl" \
+  <grand_cagra_conf.json> --cfg <grand_cagra.cfg> \
   --k 10 --base-rows 500000 --slot-rows 1000000 --metric l2 [--max-cycles N]
 ```
 
-`--metric cosine` L2-normalizes base+query and uses inner-product (cosine ≡ IP
-on normalized vectors) — for glove and text2image.
+`--metric` must match the `metric` field of the workload's `.meta.json`
+(`L2` → `l2`, `IP` → `ip`, `cosine` → `cosine`); the ground truth embedded in the
+workload was computed with that metric. `--metric cosine` L2-normalizes base+query
+and uses inner product (cosine ≡ IP on normalized vectors) — for glove.
 
 ## Per-dataset parameters
 
@@ -75,8 +77,8 @@ on normalized vectors) — for glove and text2image.
 | sift-1m        | sift_1m/base.fvecs, query.fvecs       | 128 | l2     | 500000 | 1000000 |
 | glove-100      | glove_100/base.fbin, query.fbin*      | 100 | cosine | 600000 | 1183514 |
 | deep-1m        | deep_10m/base.fbin, query.fbin        | 96  | l2     | 500000 | 1000000 |
-| text2image-1m  | text2image_10m/base.fbin, query.fbin  | 200 | cosine | 500000 | 1000000 |
-| wikipedia-1m   | wikipedia_10m/base.fbin, query.fbin   | 768 | l2     | 500000 | 1000000 |
+| text2image-1m  | text2image_10m/base.fbin, query.fbin  | 200 | ip     | 500000 | 1000000 |
+| wikipedia-1m   | wikipedia_10m/base.fbin, query.fbin   | 768 | ip     | 500000 | 1000000 |
 
 *glove vectors come from `glove_100/base.hdf5` (`train`/`test`) — convert once to fbin.
 

@@ -265,9 +265,9 @@ if(CUVS_ANN_BENCH_USE_CUVS_CAGRA)
     CUVS_CAGRA
     PATH
     src/cuvs/cuvs_benchmark.cu
-    src/freshbang/cuvs_bang_reverse_stage.cu
-    src/freshbang/cuvs_bang_reverse_naive.cu
-    src/freshbang/cuvs_bang_kernel.cu
+    src/grand_cagra/cuvs_bang_reverse_stage.cu
+    src/grand_cagra/cuvs_bang_reverse_naive.cu
+    src/grand_cagra/cuvs_bang_kernel.cu
     src/cuvs/cuvs_cagra_float.cu
     src/cuvs/cuvs_cagra_half.cu
     src/cuvs/cuvs_cagra_int8_t.cu

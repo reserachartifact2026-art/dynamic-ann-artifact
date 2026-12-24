@@ -12,20 +12,20 @@ INCLUDES := -I../common -I.. -I../../../../include -I../../../../../c/include $(
 LDFLAGS_SO := $(LIB_CUDA) -lcudart -ldl
 LDFLAGS_EXE := $(LIB_CUDA) -lcudart -ldl
 
-SO_TARGET := libfreshbang.so
-DRIVER_TARGET := freshbang_driver
+SO_TARGET := libgrand_cagra.so
+DRIVER_TARGET := grand_cagra_driver
 
-SRCS_COMMON := freshbang_wrapper.cpp
-SRCS_DRIVER := freshbang_driver.cpp $(SRCS_COMMON)
+SRCS_COMMON := grand_cagra_wrapper.cpp
+SRCS_DRIVER := grand_cagra_driver.cpp $(SRCS_COMMON)
 
 .PHONY: all clean
 
 all: $(SO_TARGET) $(DRIVER_TARGET)
 
-$(SO_TARGET): $(SRCS_COMMON) freshbang.hpp freshbang_helpers.hpp freshbang_verbose.hpp
+$(SO_TARGET): $(SRCS_COMMON) grand_cagra.hpp grand_cagra_helpers.hpp grand_cagra_verbose.hpp
 	$(CXX) $(CXXFLAGS) -fPIC -shared $(DEFINES) $(INCLUDES) $(SRCS_COMMON) $(LDFLAGS_SO) -o $@
 
-$(DRIVER_TARGET): $(SRCS_DRIVER) freshbang.hpp freshbang_helpers.hpp freshbang_verbose.hpp
+$(DRIVER_TARGET): $(SRCS_DRIVER) grand_cagra.hpp grand_cagra_helpers.hpp grand_cagra_verbose.hpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) $(INCLUDES) $(SRCS_DRIVER) $(LDFLAGS_EXE) -o $@
 
 clean:

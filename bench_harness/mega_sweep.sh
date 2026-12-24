@@ -7,8 +7,8 @@ RESULTS_ROOT="${RESULTS_ROOT:-${DATA_ROOT}/results}"
 export PROJECT_ROOT DATA_ROOT RESULTS_ROOT
 MEGA="$RESULTS_ROOT/MEGA_SWEEP"
 BENCH="${PROJECT_ROOT}/bench_harness"
-GB="${DATA_ROOT}/freshbang_data"
-FB="${DATA_ROOT}/freshbang"
+GB="${DATA_ROOT}/grand_cagra_data"
+GC="${DATA_ROOT}/grand_cagra"
 FDADIR="${PROJECT_ROOT}/FreshDiskANN-Naive"
 FDABIN="${PROJECT_ROOT}/FreshDiskANN-Naive/bin/fda_fresh_diskann"
 FDA2DIR="${PROJECT_ROOT}/FreshDiskANN-Naive/FreshDiskANN_sequentialModel"
@@ -29,21 +29,21 @@ RESULTS="$MEGA/msturing100m" GPU_SVF=$G ./bench.sh -d msturing100m -s svf -a all
 mkdir -p "$MEGA/msturing100m"
 for w in expiration_time interleaved msturing_ih sliding_window; do
   echo "  fda msturing100m $w"
-  CUDA_VISIBLE_DEVICES=$G FDA_SKIP_MERGE=1 "$FDABIN" $GB/vamana_msturing_50m.out $FB/workloads/msturing-100m/msturing-100m_$w.jsonl $FB/data/msturing_100m/query.fbin $GB/msturing_gt_placeholder.bin --searchL 100 --k 10 --base-data $FB/data/msturing_100m/base.fbin --metric l2 --m 51 --t 1000000 --insert-batch 2000 --query-batch 2000 > "$MEGA/msturing100m/fda_msturing-100m_$w.log" 2>&1 || echo "    exit $?"
+  CUDA_VISIBLE_DEVICES=$G FDA_SKIP_MERGE=1 "$FDABIN" $GB/vamana_msturing_50m.out $GC/workloads/msturing-100m/msturing-100m_$w.jsonl $GC/data/msturing_100m/query.fbin $GB/msturing_gt_placeholder.bin --searchL 100 --k 10 --base-data $GC/data/msturing_100m/base.fbin --metric l2 --m 51 --t 1000000 --insert-batch 2000 --query-batch 2000 > "$MEGA/msturing100m/fda_msturing-100m_$w.log" 2>&1 || echo "    exit $?"
 done
 ( cd "$FDA2DIR" && sed -i -E "s/^#define D .*/#define D 100/" baseline_src/vamana.h && make compile P=8 >/dev/null 2>&1 )
 for w in expiration_time interleaved msturing_ih sliding_window; do
   echo "  fda2 msturing100m $w"
-  CUDA_VISIBLE_DEVICES=$G FDA2_MEDOID_LAST=1 "$FDA2BIN" $GB/vamana_msturing_50m.out $FB/workloads/msturing-100m/msturing-100m_$w.jsonl $FB/data/msturing_100m/query.fbin $GB/msturing_gt_placeholder.bin --searchL 100 --k 10 --base-data $FB/data/msturing_100m/base.fbin --metric l2 --insert-batch 10000 --query-batch 10000 --delete-batch 10000 > "$MEGA/msturing100m/fda2_msturing-100m_$w.log" 2>&1 || echo "    exit $?"
+  CUDA_VISIBLE_DEVICES=$G FDA2_MEDOID_LAST=1 "$FDA2BIN" $GB/vamana_msturing_50m.out $GC/workloads/msturing-100m/msturing-100m_$w.jsonl $GC/data/msturing_100m/query.fbin $GB/msturing_gt_placeholder.bin --searchL 100 --k 10 --base-data $GC/data/msturing_100m/base.fbin --metric l2 --insert-batch 10000 --query-batch 10000 --delete-batch 10000 > "$MEGA/msturing100m/fda2_msturing-100m_$w.log" 2>&1 || echo "    exit $?"
 done
 
 echo "===== 100M deep-100m ($(date)) ====="
 RESULTS="$MEGA/deep100m" GPU_SVF=$G ./bench.sh -d deep100m -s svf -w sliding_window -a all -L 100 > "$MEGA/_log_deep100m_svf.txt" 2>&1 || true
 ( cd "$FDADIR" && sed -i -E "s/^#define D .*/#define D 96/" baseline_src/vamana.h && make compile >/dev/null 2>&1 )
 mkdir -p "$MEGA/deep100m"
-CUDA_VISIBLE_DEVICES=$G FDA_SKIP_MERGE=1 "$FDABIN" $GB/vamana_deep_50m.out $FB/workloads/deep-100m/deep-100m_sliding_window.jsonl $FB/data/deep_10m/query.fbin $GB/deep_gt_placeholder.bin --searchL 100 --k 10 --base-data $FB/data/deep_100m/base.fbin --metric l2 --m 51 --t 1000000 --insert-batch 2000 --query-batch 2000 > "$MEGA/deep100m/fda_deep-100m_sliding_window.log" 2>&1 || echo "    fda exit $?"
+CUDA_VISIBLE_DEVICES=$G FDA_SKIP_MERGE=1 "$FDABIN" $GB/vamana_deep_50m.out $GC/workloads/deep-100m/deep-100m_sliding_window.jsonl $GC/data/deep_10m/query.fbin $GB/deep_gt_placeholder.bin --searchL 100 --k 10 --base-data $GC/data/deep_100m/base.fbin --metric l2 --m 51 --t 1000000 --insert-batch 2000 --query-batch 2000 > "$MEGA/deep100m/fda_deep-100m_sliding_window.log" 2>&1 || echo "    fda exit $?"
 ( cd "$FDA2DIR" && sed -i -E "s/^#define D .*/#define D 96/" baseline_src/vamana.h && make compile P=8 >/dev/null 2>&1 )
-CUDA_VISIBLE_DEVICES=$G FDA2_MEDOID_LAST=1 "$FDA2BIN" $GB/vamana_deep_50m.out $FB/workloads/deep-100m/deep-100m_sliding_window.jsonl $FB/data/deep_10m/query.fbin $GB/deep_gt_placeholder.bin --searchL 100 --k 10 --base-data $FB/data/deep_100m/base.fbin --metric l2 --insert-batch 10000 --query-batch 10000 --delete-batch 10000 > "$MEGA/deep100m/fda2_deep-100m_sliding_window.log" 2>&1 || echo "    fda2 exit $?"
+CUDA_VISIBLE_DEVICES=$G FDA2_MEDOID_LAST=1 "$FDA2BIN" $GB/vamana_deep_50m.out $GC/workloads/deep-100m/deep-100m_sliding_window.jsonl $GC/data/deep_10m/query.fbin $GB/deep_gt_placeholder.bin --searchL 100 --k 10 --base-data $GC/data/deep_100m/base.fbin --metric l2 --insert-batch 10000 --query-batch 10000 --delete-batch 10000 > "$MEGA/deep100m/fda2_deep-100m_sliding_window.log" 2>&1 || echo "    fda2 exit $?"
 
 echo "===== CONSOLIDATE ($(date)) ====="
 for d in "$MEGA"/*/; do python3 consolidate.py "$d" >/dev/null 2>&1 || true; done

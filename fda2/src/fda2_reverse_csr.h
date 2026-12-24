@@ -11,7 +11,7 @@
 // Compressed (reduced) reverse graph — the 100M-scale replacement for the naive
 // [capacity x R] reverse graph of the CAGRA delete (fda2_delete_cagra.cu).
 //
-// Port of the ReverseStage in freshbang/cuvs_bang_reverse_stage.cu (approach 2,
+// Port of the ReverseStage in grand_cagra/cuvs_bang_reverse_stage.cu (approach 2,
 // "reduced CSR"). IN(r) is the union of
 //   * the valid entries of r in a base CSR holding only unique, live,
 //     NON-reciprocal in-edges, plus zero or more destination-sorted delta CSRs

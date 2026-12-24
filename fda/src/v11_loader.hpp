@@ -11,7 +11,7 @@
 //   per-query top-k id list computed against the active set at that step.
 //
 // This header is dependency-free (no nlohmann, no CUDA) and callback-based so
-// every consumer (MVCC / BANG / FDA executors, the FreshBANG driver) can adapt
+// every consumer (MVCC / BANG / FDA executors, the GrAND-CAGRA driver) can adapt
 // it to its own event representation without ODR clashes.
 //
 // VecStore<T> is templatized on the native dataset element type:
@@ -261,7 +261,7 @@ inline void stream(const std::string& path,
 
 // ---------------------------------------------------------------------------
 // Per-batch streaming: callbacks receive whole batches (for drivers that want
-// to call a BatchedInsert/Search API directly, e.g. FreshBANG).
+// to call a BatchedInsert/Search API directly, e.g. GrAND-CAGRA).
 //   onInsertBatch(const std::vector<unsigned>& ids)
 //   onDeleteBatch(const std::vector<unsigned>& ids)
 //   onQueryBatch (const std::vector<unsigned>& qids,

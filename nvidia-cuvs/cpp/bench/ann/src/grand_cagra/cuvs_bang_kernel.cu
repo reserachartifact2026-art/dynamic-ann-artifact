@@ -44,7 +44,7 @@ void log_delete_reverse_graph_mode(DeleteReverseGraphMode mode)
 {
   static std::once_flag logged;
   std::call_once(logged, [mode] {
-    std::printf("[FreshBANG] DeleteReverseGraphMode=%s\n",
+    std::printf("[GrandCagra] DeleteReverseGraphMode=%s\n",
                 delete_reverse_graph_mode_name(mode));
   });
 }
@@ -611,7 +611,7 @@ void launch_cuvs_bang_merge_insert_neighbors(
     device_ids.data(), num_ids, degree, batch_k, graph_rows, deleted_rows,
     batch_neighbors, batch_distances, neighbors, distances, inner_product, min_x1);
   RAFT_CUDA_TRY(cudaPeekAtLastError());
-  if (freshbang_verbose_logging_enabled()) {
+  if (grand_cagra_verbose_logging_enabled()) {
     std::printf("[bang][insert_batch_knn] ids=%zu degree=%d batch_k=%d old_anchors=%d\n",
                 num_ids, degree, batch_k, min_x1);
   }
@@ -646,7 +646,7 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
   }
   log_delete_reverse_graph_mode(reverse_graph_mode);
   if (graph_cols > 32) {
-    throw std::runtime_error("FreshBANG insert requires graph degree <= 32");
+    throw std::runtime_error("GrAND-CAGRA insert requires graph degree <= 32");
   }
   
   auto* mutable_graph_ptr = const_cast<uint32_t*>(graph_ptr);
@@ -709,7 +709,7 @@ void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
   RAFT_CUDA_TRY(cudaFree(params.row_num));
   RAFT_CUDA_TRY(cudaFree(d_insert_vectors));
 
-  if (freshbang_verbose_logging_enabled()) {
+  if (grand_cagra_verbose_logging_enabled()) {
     std::printf("[bang] insert kernel processed=%zu ids\n", num_ids);
   }
 }
@@ -1332,7 +1332,7 @@ void launch_cuvs_bang_delete_kernel(const uint64_t* ids,
     throw;
   }
   RAFT_CUDA_TRY(cudaFree(device_ids));
-  if (freshbang_verbose_logging_enabled()) {
+  if (grand_cagra_verbose_logging_enabled()) {
     std::printf("[bang] delete processed=%zu ids\n", num_ids);
   }
 }

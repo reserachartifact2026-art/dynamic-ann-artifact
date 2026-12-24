@@ -2,8 +2,8 @@
  * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
  * SPDX-License-Identifier: Apache-2.0
  *
- * FreshBANG-specific helper layer: dlsym dispatch plus minimal bench utility wrappers
- * needed by freshbang_wrapper, without depending on common/bench_api.hpp.
+ * GrAND-CAGRA-specific helper layer: dlsym dispatch plus minimal bench utility wrappers
+ * needed by grand_cagra_wrapper, without depending on common/bench_api.hpp.
  */
 #pragma once
 
@@ -297,8 +297,8 @@ inline auto create_search_param(const std::string& algo, const nlohmann::json& c
 
 inline auto get_bench_api_mutex() -> std::recursive_mutex&
 {
-  static std::recursive_mutex g_freshbang_api_mutex;
-  return g_freshbang_api_mutex;
+  static std::recursive_mutex g_grand_cagra_api_mutex;
+  return g_grand_cagra_api_mutex;
 }
 
 template <typename T>

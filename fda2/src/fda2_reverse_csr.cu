@@ -9,7 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
-// Port of freshbang/cuvs_bang_reverse_stage.cu (see fda2_reverse_csr.h for the
+// Port of grand_cagra/cuvs_bang_reverse_stage.cu (see fda2_reverse_csr.h for the
 // list of adaptations). Kernel names map to the reference as
 //   countBaseKernel/fillBaseKernel        reverse_stage_{count,fill}_base_csr_kernel
 //   rcsrUnlinkInEdge                      reverse_stage_unlink_in_edge
