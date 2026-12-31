@@ -14,7 +14,6 @@
 
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
-#include <cuvs/neighbors/brute_force.hpp>
 #include <cuvs/neighbors/common.hpp>
 #include <cuvs/neighbors/composite/merge.hpp>
 #include <cuvs/neighbors/dynamic_batching.hpp>
@@ -23,8 +22,7 @@
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/logger.hpp>
-#include <raft/core/operators.hpp>
-#include <raft/linalg/unary_op.cuh>
+#include <raft/util/cuda_utils.cuh>
 #include <raft/util/cudart_utils.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -32,7 +30,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -54,19 +55,6 @@
 namespace cuvs::bench {
 
 namespace detail {
-void launch_cuvs_bang_merge_insert_neighbors(const uint64_t* ids,
-                                            size_t num_ids,
-                                            int degree,
-                                            int batch_k,
-                                            int64_t graph_rows,
-                                            const uint8_t* deleted_rows,
-                                            const int64_t* batch_neighbors,
-                                            const float* batch_distances,
-                                            algo_base::index_type* neighbors,
-                                            float* distances,
-                                            bool inner_product,
-                                            cudaStream_t stream);
-
 template <typename T>
 void launch_cuvs_bang_insert_kernel(const uint64_t* ids,
                                     size_t num_ids,
@@ -326,7 +314,6 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   size_t delete_workspace_max_ids_{0};
 
   void ensure_delete_workspace(size_t required_ids, int64_t graph_rows);
-
   inline void ensure_reverse_counts_buffer(int64_t graph_rows)
   {
     if (graph_rows <= 0) { return; }
@@ -1782,7 +1769,7 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
     }
   }
   if (index_->graph().extent(1) > 32) {
-    throw std::runtime_error("Within-batch insertion supports graph degree up to 32");
+    throw std::runtime_error("Insertion supports graph degree up to 32");
   }
   if (!input_dataset_v_ || input_dataset_v_->extent(1) == 0) {
     throw std::runtime_error("Dataset view is not initialized; call set_search_dataset() first.");
@@ -1888,8 +1875,8 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
   search_ex(queries, // on device
             static_cast<int>(batch_size),
             k,
-            neighbors, // on device
-            distances, // on device
+            neighbors,
+            distances,
             nullptr);
   raft::resource::sync_stream(handle_);
   end = std::chrono::high_resolution_clock::now();
@@ -1898,50 +1885,6 @@ void cuvs_cagra<T, IdxT>::insert(const T* vectors, size_t num_vectors, const uin
     std::cout << "[insert] search_ex took " << duration_ms.count() << " ms for "
               << batch_size << " queries." << std::endl;
   }
-
-  bool batch_knn_enabled = false;
-  if (const char* value = std::getenv("CUVS_BENCH_INSERT_BATCH_KNN")) {
-    if (std::strcmp(value, "1") == 0) {
-      batch_knn_enabled = true;
-    } else if (std::strcmp(value, "0") != 0) {
-      throw std::runtime_error("CUVS_BENCH_INSERT_BATCH_KNN must be 0 or 1");
-    }
-  }
-  if (verbose) {
-    std::printf("[bang][insert_ablation] batch_knn=%d num_vectors=%zu\n",
-                static_cast<int>(batch_knn_enabled && num_vectors > 1), num_vectors);
-  }
-  if (batch_knn_enabled && num_vectors > 1) {
-    auto batch_k = static_cast<int>(std::min<size_t>(num_vectors, static_cast<size_t>(k) + 1));
-    rmm::device_uvector<float> batch_vectors(num_vectors * static_cast<size_t>(dim_), stream);
-    raft::linalg::unaryOp(batch_vectors.data(), queries, batch_vectors.size(),
-                          raft::cast_op<float>(), stream);
-    auto batch_view = raft::make_device_matrix_view<const float, int64_t>(
-      batch_vectors.data(), batch_size, dim_);
-    cuvs::neighbors::brute_force::index_params batch_params;
-    batch_params.metric = index_->metric();
-    auto batch_index = cuvs::neighbors::brute_force::build(handle_, batch_params, batch_view);
-    rmm::device_uvector<int64_t> batch_neighbors(num_vectors * batch_k, stream);
-    rmm::device_uvector<float> batch_distances(num_vectors * batch_k, stream);
-    for (int64_t start_row = 0; start_row < batch_size; start_row += 1024) {
-      auto tile_rows = std::min<int64_t>(1024, batch_size - start_row);
-      cuvs::neighbors::brute_force::search(
-        handle_, cuvs::neighbors::brute_force::search_params{}, batch_index,
-        raft::make_device_matrix_view<const float, int64_t>(
-          batch_vectors.data() + start_row * dim_, tile_rows, dim_),
-        raft::make_device_matrix_view<int64_t, int64_t>(
-          batch_neighbors.data() + start_row * batch_k, tile_rows, batch_k),
-        raft::make_device_matrix_view<float, int64_t>(
-          batch_distances.data() + start_row * batch_k, tile_rows, batch_k));
-    }
-    detail::launch_cuvs_bang_merge_insert_neighbors(
-      ids, num_vectors, k, batch_k, graph_view.extent(0),
-      static_cast<const uint8_t*>(d_deleted_rows_->data()),
-      batch_neighbors.data(), batch_distances.data(), neighbors, distances,
-      index_->metric() == cuvs::distance::DistanceType::InnerProduct, stream);
-    raft::resource::sync_stream(handle_);
-  }
-
 #if 0
 // debugging
 // for queries 500000 to 500,100 verify if the retrieved neighbors are < 5000,0000
